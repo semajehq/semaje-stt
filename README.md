@@ -1,8 +1,15 @@
 # semaje-stt
 
-Open-source speech-to-text for any audio, in 1,600+ languages: Whisper + Meta
-Omnilingual ASR behind one HTTP contract ([contract.md](contract.md)). Part of
+Open-source speech-to-text for any audio: Whisper + Meta Omnilingual ASR behind
+one HTTP contract ([contract.md](contract.md)). Part of
 [semaje](https://github.com/semajehq/semaje); runs standalone too.
+
+Language coverage, counted from the pinned registry: the registry lists **1,693
+languages**; **1,674** are routed to an installed engine by default (1,642 to
+Omnilingual, 32 to Whisper) and the other 19 get a clear 400 `unknown_language`.
+Accuracy is measured for **7 languages** (tables below and in semaje's
+`docs/languages.md`). Routed means an engine lists the language, not that its
+accuracy is known.
 
 ```bash
 docker run -p 8011:8011 -v semaje-models:/models ghcr.io/semajehq/semaje-stt:2.0.0
@@ -80,7 +87,8 @@ LLM-1B 9.1 GB (see `semaje_stt/models.py`).
 - **Whisper** (MIT): strong on ~30 high-resource languages (`STT_WHISPER_STRONG`),
   word timestamps, translation to English. `base` is the CPU default; `large-v3-turbo`
   on a GPU.
-- **Omnilingual ASR** (Apache-2.0): 1,600+ languages; `auto` routing sends every
+- **Omnilingual ASR** (Apache-2.0): Meta lists 1,600+ languages for the model;
+  1,642 registry entries route here by default. `auto` routing sends every
   language Whisper is not strong at here. CTC cards are fast and language-agnostic;
   LLM cards take a language hint and are more accurate but need much more memory
   (LLM-300M on CPU: ~4x slower than real time).

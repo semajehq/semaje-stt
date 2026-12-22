@@ -103,3 +103,42 @@ def test_platform_compose_matches_what_this_service_reads():
     assert names == set(COMPOSE_STT_ENV), f"compose drifted: update COMPOSE_STT_ENV ({sorted(names ^ set(COMPOSE_STT_ENV))})"
     assert names <= env_names_read_by_service()
     assert "/health/ready" in block
+
+
+def registry_coverage() -> dict[str, int]:
+    """Listed / routed-per-engine / refused counts under the default `auto` policy with
+    both engines installed, computed from the pinned registry. Deterministic."""
+    from semaje_languages import UnknownLanguage, registry
+    from semaje_stt.router import route
+
+    counts = {"listed": 0, "whisper": 0, "omnilingual": 0, "refused": 0}
+    for language in registry().languages:
+        counts["listed"] += 1
+        try:
+            counts[route(language, "auto", {"whisper", "omnilingual"}).engine] += 1
+        except UnknownLanguage:
+            counts["refused"] += 1
+    return counts
+
+
+def test_coverage_numbers_in_docs_match_the_registry():
+    """Docs state counted coverage, not a catalog claim. When semaje-languages changes,
+    this fails until README.md and contract.md are updated."""
+    c = registry_coverage()
+    routed = c["whisper"] + c["omnilingual"]
+    for name in ("README.md", "contract.md"):
+        text = " ".join(DOCS[name].replace("**", "").split())
+        assert f"{c['listed']:,} languages" in text, name
+        assert f"{routed:,} are routed to an installed engine by default" in text, name
+        assert f"{c['omnilingual']:,} Omnilingual" in text or f"{c['omnilingual']:,} to Omnilingual" in text, name
+        assert f"{c['whisper']} Whisper" in text or f"{c['whisper']} to Whisper" in text, name
+    assert f"other {c['refused']} get a clear 400" in " ".join(README.replace("**", "").split())
+
+
+@pytest.mark.parametrize("name", ["README.md", "contract.md"])
+def test_docs_make_no_unqualified_catalog_size_claim(name):
+    """"1,600+ languages" is Meta's claim for the model; the service may only repeat it
+    attributed to Meta, never as its own coverage."""
+    for line in DOCS[name].splitlines():
+        if "1,600+" in line or "1600+" in line:
+            assert "Meta lists" in line, f"{name}: {line.strip()}"

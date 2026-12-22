@@ -1,7 +1,9 @@
 # STT Service Contract (v2)
 
-Open-source speech-to-text for any audio format in 1,600+ languages. The only
-component that runs a speech-recognition model. The semaje platform calls this contract
+Open-source speech-to-text for any audio format. The registry lists 1,693
+languages; 1,674 are routed to an installed engine by default (1,642 Omnilingual,
+32 Whisper) and accuracy is measured for 7. The only component that runs a
+speech-recognition model. The semaje platform calls this contract
 through its STT client (`services/speech/stt-client.ts` in semajehq/semaje).
 
 Base URL: `STT_URL` (default `http://localhost:8011`). Optional auth: when
@@ -23,6 +25,9 @@ well (`STT_WHISPER_STRONG`, default ≤15% FLEURS WER list) goes to Whisper;
 everything else goes to Omnilingual. With no language, Whisper's language ID
 decides (detections below p=0.6 go to Omnilingual). `translate` always runs on
 Whisper. A missing engine degrades to the other where it can; otherwise 400.
+A language no recognition engine lists (19 registry entries that exist only for
+text-to-speech voices, e.g. `ara_Arab`, `sqi_Latn`) is refused with 400
+`unknown_language` under every `engine` value, never guessed.
 
 ## `POST /transcribe` (multipart)
 
