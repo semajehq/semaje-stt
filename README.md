@@ -14,7 +14,7 @@ Native (needed on Apple Silicon for the Omnilingual engine):
 ```bash
 make setup            # venv + models in ~/.local/share/semaje (outside cloud-synced folders)
 make run              # :8011
-make test             # gate tests (<5 s, no models; needs ffmpeg)
+make test             # gate tests (~5 s, no models; needs ffmpeg)
 make eval-fleurs      # real-speech WER/CER per language on FLEURS (service running)
 make eval             # English smoke eval (macOS `say`)
 ```
@@ -31,6 +31,137 @@ make eval             # English smoke eval (macOS `say`)
 
 Languages come from [semaje-languages](https://github.com/semajehq/semaje-languages)
 (pinned in `requirements.txt`).
+
+## Operator guide (self-host)
+
+### Images
+
+Published to `ghcr.io/semajehq/semaje-stt` (public) on every `v*` tag and on `main`:
+
+| tag | what |
+|---|---|
+| `X.Y.Z`, `X.Y`, `latest` | CPU, multi-arch. `linux/amd64` has Whisper + Omnilingual; `linux/arm64` is Whisper-only (see below) |
+| `X.Y.Z-cuda`, `X.Y-cuda`, `latest-cuda` | NVIDIA CUDA 12, `linux/amd64`, both engines on the GPU |
+| `main`, `main-cuda`, `sha-<commit>`, `sha-<commit>-cuda` | unreleased builds of `main` |
+
+Every image runs as uid 10001 (`semaje`), keeps models in the `/models` volume
+(downloaded on first start, never baked in), and has a Docker `HEALTHCHECK` on
+`/health/ready`. CI boots each image, waits for that healthcheck with a token set,
+and transcribes a committed fixture on both engines before publishing
+(`scripts/smoke_image.sh`; run it against any local build the same way).
+
+**Linux arm64 (Graviton, Ampere, Raspberry Pi, Docker on Apple Silicon)**: fairseq2,
+Omnilingual's runtime, ships no Linux arm64 wheels, so the arm64 image is
+Whisper-only. It starts normally; `/health` reports
+`"unavailable": {"omnilingual": "not available on Linux arm64: ..."}` and a request
+for a language only Omnilingual serves gets 400 `unknown_language` with the same
+reason. For low-resource languages on ARM hardware run the `linux/amd64` image
+(emulated, slow) or run natively on macOS with `make setup`.
+
+### Hardware sizing
+
+RAM figures are resident model size plus headroom; add about 0.1 GB per minute of
+audio per concurrent request (decoded 16 kHz float32 samples are held in memory).
+
+| profile | image | models | CPU / RAM / disk | notes |
+|---|---|---|---|---|
+| Minimal | CPU, arm64 or amd64 | Whisper `base` only | 2 vCPU / 4 GB / 8 GB | no low-resource languages on arm64 |
+| Default (compose) | CPU, amd64 | Whisper `base` + `omniASR_CTC_300M_v2` | 4 vCPU / 8 GB / 12 GB | measured quality bar below; RTF 0.1-0.25 on a laptop CPU |
+| Better CPU | CPU, amd64 | Whisper `small` + `omniASR_CTC_1B_v2` | 8 vCPU / 16 GB / 16 GB | |
+| GPU | `-cuda` | Whisper `large-v3-turbo` + `omniASR_LLM_1B_v2` (image defaults) | 16 GB VRAM (T4, L4, A10) / 16 GB RAM / 25 GB | `STT_MAX_CONCURRENCY=2` by default |
+
+`GET /models` lists every model with its license, disk, RAM and VRAM needs and a
+recommendation for the host it runs on. Model sizes: Whisper tiny 75 MB to
+large-v3 3.1 GB; Omnilingual CTC-300M 1.3 GB, CTC-1B 3.9 GB, LLM-300M 6.5 GB,
+LLM-1B 9.1 GB (see `semaje_stt/models.py`).
+
+### Model choices
+
+- **Whisper** (MIT): strong on ~30 high-resource languages (`STT_WHISPER_STRONG`),
+  word timestamps, translation to English. `base` is the CPU default; `large-v3-turbo`
+  on a GPU.
+- **Omnilingual ASR** (Apache-2.0): 1,600+ languages; `auto` routing sends every
+  language Whisper is not strong at here. CTC cards are fast and language-agnostic;
+  LLM cards take a language hint and are more accurate but need much more memory
+  (LLM-300M on CPU: ~4x slower than real time).
+- **MMS-1b-all** (CC-BY-NC-4.0, opt-in only): see [Kikuyu and Dholuo](#kikuyu-and-dholuo).
+- Switch at runtime with `POST /models/activate`; the choice persists in
+  `/models/.semaje-active.json` and **wins over the env vars** on later starts.
+  Delete that file (or activate again) to go back to the env defaults.
+
+### Environment variables
+
+| variable | default | what |
+|---|---|---|
+| `STT_ROUTING` | `auto` | `auto` (per-language), `whisper`, or `omnilingual` |
+| `STT_WHISPER_BACKEND` | `faster-whisper` | or `whisper.cpp` (legacy alias `WHISPER_BACKEND`) |
+| `STT_WHISPER_MODEL` | `base` (CUDA: `large-v3-turbo`) | `tiny` `base` `small` `medium` `large-v3-turbo` `large-v3` (alias `WHISPER_MODEL`) |
+| `STT_DEVICE` | `cpu` (CUDA: `cuda`) | Whisper device: `cpu`, `cuda`, `auto` (alias `WHISPER_DEVICE`) |
+| `STT_COMPUTE_TYPE` | `int8` (CUDA: `float16`) | Whisper precision (alias `WHISPER_COMPUTE_TYPE`) |
+| `STT_WHISPER_STRONG` | built-in list | comma list of Whisper codes routed to Whisper under `auto` |
+| `WHISPER_CPP_BIN` · `WHISPER_CPP_MODEL` · `WHISPER_CPP_THREADS` | `vendor/whisper.cpp/...` | whisper.cpp backend only |
+| `STT_OMNILINGUAL_ENABLED` | `true` | `false` runs Whisper only |
+| `STT_OMNILINGUAL_MODEL` | `omniASR_CTC_300M_v2` (CUDA: `omniASR_LLM_1B_v2`) | Omnilingual model card |
+| `STT_OMNILINGUAL_DEVICE` | `auto` | `auto`, `cpu`, `cuda`, `mps` |
+| `STT_OMNILINGUAL_DTYPE` | `auto` | `float32` on CPU, `bfloat16` on GPU; `bfloat16` on CPU halves RAM, slower |
+| `STT_OMNILINGUAL_BATCH` | `4` | chunks per Omnilingual batch |
+| `STT_OMNILINGUAL_MAX_CHUNK_SEC` | `30` | silence-cut chunk length (cards reject >= 40 s) |
+| `STT_ALLOW_NONCOMMERCIAL` | `false` | allow MMS-1b-all (CC-BY-NC-4.0) |
+| `STT_MMS_LANGUAGES` | `kik,luo` | ISO 639-3 codes MMS serves when allowed |
+| `STT_MMS_MODEL` · `STT_MMS_CACHE` | `facebook/mms-1b-all` · HF default | MMS weights and cache dir |
+| `STT_MODEL_DIR` | `/models` in images | model cache (aliases `WHISPER_MODEL_DIR`, `HF_HOME`) |
+| `STT_WARMUP` | `true` | load every engine at startup; readiness waits for them |
+| `STT_API_TOKEN` | empty | when set, every route except `/health*` needs `Authorization: Bearer` |
+| `STT_MAX_UPLOAD_MB` | `2048` | request body limit, enforced while it streams |
+| `STT_MAX_DURATION_SEC` | `21600` | audio length limit (header and decoded) |
+| `STT_MAX_CONCURRENCY` | `1` (CUDA: `2`) | transcriptions running at once; size to RAM |
+| `STT_QUEUE_TIMEOUT_SEC` | `300` | wait for a slot before 503 `busy` |
+| `STT_TRANSCRIBE_TIMEOUT_SEC` | `0` (off) | 504 `timeout` after this many seconds |
+| `STT_FFMPEG_TIMEOUT_SEC` | `1800` | decode timeout |
+| `FFMPEG_BIN` · `FFPROBE_BIN` | `ffmpeg` · `ffprobe` | decoder binaries |
+| `STT_SHUTDOWN_GRACE_SEC` | `30` | on SIGTERM, wait this long for in-flight requests |
+| `STT_LOG_LEVEL` | `INFO` | JSON logs on stderr |
+| `STT_HOST` · `STT_PORT` | `0.0.0.0` · `8011` | listen address (aliases `WHISPER_HOST`, `WHISPER_PORT`) |
+| `PYANNOTE_MODEL` · `HF_TOKEN` | `pyannote/speaker-diarization-3.1` | diarization (optional `requirements-diarization.txt`) |
+| `NVIDIA_VISIBLE_DEVICES` | set by the NVIDIA runtime | GPU hint for `GET /models` recommendations |
+
+Eval-only: `STT_URL` (legacy `WHISPER_URL`), `EVAL_REPORT_PATH`, `EVAL_WER_THRESHOLD`, `FLEURS_N`,
+`FLEURS_CACHE`, `FLEURS_BASELINE`, `FLEURS_MAX_REL_REGRESSION`,
+`FLEURS_REQUIRE_BASELINE`, `WAXAL_N`, `WAXAL_CACHE`.
+
+Security notes: set `STT_API_TOKEN` whenever the port is reachable by anything
+but the platform (model download/activate/delete are on the same API). Bodies are
+capped while streaming; slow-upload (slowloris) protection belongs to the reverse
+proxy in front. Give the container a `stop_grace_period` at least
+`STT_SHUTDOWN_GRACE_SEC` so in-flight requests finish on restart.
+
+### Evals (quality gate)
+
+| command | what | gate |
+|---|---|---|
+| `make test` | gate tests, no models, ~5 s | every commit (CI) |
+| `make eval-fleurs` | real speech, 6 languages x 5 FLEURS clips, against a running service | absolute CER per language (`evals/fleurs_thresholds.json`), **and** no more than +10% relative CER vs the newest `evals/fleurs-baseline-*.json` where comparable (same N, same engine:model), and `auto` never worse than forced Whisper |
+| `make eval-fleurs ARGS="--engines auto,whisper --require-baseline"` | periodic run | as above; also fails if a row cannot be compared to the baseline |
+| `make eval-waxal` | Kikuyu/Dholuo on WAXAL | `evals/waxal_thresholds.json` |
+| `make eval` | English smoke with macOS `say` | worst WER <= `EVAL_WER_THRESHOLD` (0.20) |
+
+Exit code 1 on any failure; the JSON report (`EVAL_REPORT_PATH`) lists every check.
+After an intentional model upgrade, run the eval, review it, and commit the report
+as a new dated `fleurs-baseline-YYYY-MM-DD.json`.
+
+### Troubleshooting
+
+| symptom | cause / fix |
+|---|---|
+| `stt` never healthy, compose waits forever, token set | 2.0.0 required the token on `/health/ready`; fixed after 2.0.0 (probes are public). Upgrade, or leave `STT_API_TOKEN` empty on 2.0.0 |
+| `/health/ready` 503 for minutes on first start | models downloading into the volume; logs show `warmup.done` per engine. `"warmup": "running"` in `/health` |
+| 400 `unknown_language` "...needs the Omnilingual engine..." | Whisper-only host: arm64 image, `STT_OMNILINGUAL_ENABLED=false`, or a broken install; `/health` `unavailable` says which |
+| `warmup.engine_disabled` with `libsndfile` | Omnilingual runtime cannot load; install `libsndfile1` (native) or use the image |
+| 503 `busy` | all `STT_MAX_CONCURRENCY` slots busy for `STT_QUEUE_TIMEOUT_SEC`; the platform retries 3 times. Raise concurrency only with RAM to match |
+| 413 `upload_too_large` / `audio_too_long` | raise `STT_MAX_UPLOAD_MB` / `STT_MAX_DURATION_SEC` |
+| `STT_WHISPER_MODEL` change has no effect | an earlier `POST /models/activate` persisted a choice in `/models/.semaje-active.json`, which wins |
+| Omnilingual LLM card very slow on CPU | expected (~4x slower than real time); use a CTC card on CPU or the `-cuda` image |
+| one failed request | every log line carries `requestId` (the platform forwards `x-request-id`): `docker logs stt 2>&1 \| grep <id>`; `transcribe.failed` has the engine error |
 
 ## Measured (2026-10-12, Apple M4 CPU, smallest models, FLEURS test, 5 clips)
 
