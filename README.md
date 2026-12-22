@@ -12,7 +12,7 @@ Accuracy is measured for **7 languages** (tables below and in semaje's
 accuracy is known.
 
 ```bash
-docker run -p 8011:8011 -v semaje-models:/models ghcr.io/semajehq/semaje-stt:2.0.0
+docker run -p 8011:8011 -v semaje-models:/models ghcr.io/semajehq/semaje-stt:2.1.0
 curl -F audio=@meeting.m4a -F language=sw http://localhost:8011/transcribe
 ```
 

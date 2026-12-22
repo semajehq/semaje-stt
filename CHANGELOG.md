@@ -8,6 +8,8 @@ push tag `vX.Y.Z`. CI refuses a tag that does not match the code version.
 
 ## [Unreleased]
 
+## [2.1.0] - 2026-12-22
+
 ### Added
 - Opt-in Meta MMS-1b-all engine (CC-BY-NC-4.0) for `STT_MMS_LANGUAGES`, only with
   `STT_ALLOW_NONCOMMERCIAL=true`; Kikuyu/Dholuo WAXAL eval (`make eval-waxal`).
