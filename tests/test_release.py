@@ -84,3 +84,18 @@ def test_multipart_body_is_well_formed():
     boundary = ctype.split("boundary=")[1]
     assert body.startswith(f"--{boundary}\r\n".encode()) and body.endswith(f"--{boundary}--\r\n".encode())
     assert b'name="language"\r\n\r\nen\r\n' in body and b'filename="a.wav"' in body
+
+
+def test_project_is_apache_2_licensed_everywhere():
+    """Launch item 2.4 / 8.4: a LICENSE file, and the same SPDX id in pyproject, both
+    image definitions and the CI metadata labels (GHCR showed licenses="")."""
+    license_text = (ROOT / "LICENSE").read_text(encoding="utf-8")
+    assert "Apache License" in license_text and "Version 2.0, January 2004" in license_text
+    pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert re.search(r'^license = "Apache-2.0"$', pyproject, re.M)
+    for dockerfile in ("Dockerfile", "Dockerfile.cuda"):
+        src = (ROOT / dockerfile).read_text(encoding="utf-8")
+        assert 'org.opencontainers.image.licenses="Apache-2.0"' in src, dockerfile
+    ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    assert ci.count("org.opencontainers.image.licenses=Apache-2.0") == 2  # CPU and CUDA metadata
+    assert "## License" in (ROOT / "README.md").read_text(encoding="utf-8")

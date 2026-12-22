@@ -35,6 +35,7 @@ ARG VERSION=dev
 ARG REVISION=unknown
 LABEL org.opencontainers.image.title="semaje-stt" \
       org.opencontainers.image.description="Open-source speech-to-text for any audio in 1,600+ languages: Whisper + Meta Omnilingual ASR behind one HTTP API. NVIDIA CUDA 12, x86-64." \
+      org.opencontainers.image.licenses="Apache-2.0" \
       org.opencontainers.image.source="https://github.com/semajehq/semaje-stt" \
       org.opencontainers.image.url="https://github.com/semajehq/semaje-stt" \
       org.opencontainers.image.documentation="https://github.com/semajehq/semaje-stt/blob/main/README.md" \

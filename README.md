@@ -228,3 +228,11 @@ With the opt-in, requests for `STT_MMS_LANGUAGES` route to MMS (response
   servers are Whisper-only (the build prints a warning; low-resource languages get a
   clear 400). Use `--platform linux/amd64` or run `setup.sh` natively on a Mac.
 - Omnilingual CTC/LLM cards reject inputs ≥40 s; the engine chunks at silences to ≤30 s.
+
+## License
+
+semaje-stt is licensed under the **Apache License 2.0** (see `LICENSE`), the same as
+the semaje platform. Models keep their own licenses: Whisper is MIT, Omnilingual ASR
+is Apache-2.0, and the opt-in MMS-1b-all weights are CC-BY-NC-4.0 (non-commercial,
+off unless `STT_ALLOW_NONCOMMERCIAL=true`). `GET /models` lists the license of every
+model.
