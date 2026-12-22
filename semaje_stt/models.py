@@ -104,6 +104,13 @@ def model_exists(model: str | None, engine: str = "faster-whisper") -> bool:
     return any(item["id"] == model for item in registry)
 
 
+def require_known(engine: str, model: str) -> None:
+    """Only registry (engine, model) pairs may reach the filesystem. Model ids are a
+    fixed allowlist, so a request can never name ".", ".." or any other path."""
+    if engine not in ENGINES or not model_exists(model, engine):
+        raise ValueError(f"unknown backend or model: {engine}/{model}")
+
+
 def _default_active() -> dict:
     return {
         "whisper": {"backend": config.BACKEND, "model": config.MODEL},
@@ -171,6 +178,19 @@ def cache_size(path: Path) -> int:
     return sum(item.stat().st_size for item in path.rglob("*") if item.is_file())
 
 
+def omnilingual_unavailable_reason() -> str | None:
+    """Why the Omnilingual engine is not installed here, in operator terms; None if it is."""
+    if not config.OMNILINGUAL_ENABLED:
+        return "disabled by STT_OMNILINGUAL_ENABLED=false"
+    if omnilingual_available():
+        return None
+    if platform.system() == "Linux" and platform.machine().lower() in ("aarch64", "arm64"):
+        return ("not available on Linux arm64: fairseq2 (Omnilingual's runtime) ships no Linux arm64 "
+                "wheels, so this image is Whisper-only. Run the linux/amd64 image (or the CUDA image), "
+                "or run natively on macOS.")
+    return "omnilingual-asr is not installed (pip install -r requirements-omnilingual.txt)"
+
+
 def omnilingual_available() -> bool:
     try:
         import importlib.util
@@ -214,8 +234,7 @@ def list_models() -> list[dict]:
 
 
 def download_model(engine: str, model: str) -> dict:
-    if not model_exists(model, engine):
-        raise ValueError(f"unknown model: {model}")
+    require_known(engine, model)
     target = model_path(engine, model)
     target.parent.mkdir(parents=True, exist_ok=True)
     if engine == "faster-whisper":
@@ -239,6 +258,7 @@ def download_model(engine: str, model: str) -> dict:
 
 
 def delete_model(engine: str, model: str) -> None:
+    require_known(engine, model)
     active = active_config()
     if engine == "omnilingual":
         if active["omnilingual"]["model"] == model:

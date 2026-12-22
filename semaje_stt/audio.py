@@ -41,6 +41,11 @@ class UndecodableAudio(AudioError):
     code = "undecodable_audio"
 
 
+class InvalidChannel(AudioError):
+    status = 400
+    code = "invalid_channel"
+
+
 class AudioTooLong(AudioError):
     status = 413
     code = "audio_too_long"
@@ -140,23 +145,61 @@ def channel_filter(channel: str, layout: str = "") -> str | None:
         return "pan=mono|c0=c1"
     if channel.isdigit():
         return f"pan=mono|c0=c{int(channel)}"
-    raise AudioError(f"Invalid channel {channel!r}; use mix, left, right, or a channel index.")
+    raise InvalidChannel(f"Invalid channel {channel!r}; use mix, left, right, or a channel index.")
+
+
+# Uploads keep their extension only when it is a known audio/video container, so a
+# caller-chosen name (".m3u8", ".ffconcat", ".sdp") can never select a playlist or
+# network demuxer. Everything else is saved as ".bin" and ffmpeg detects the format
+# from the bytes.
+SAFE_SUFFIXES = frozenset("""
+.3g2 .3gp .aac .ac3 .adts .aif .aifc .aiff .amr .asf .au .avi .caf .eac3 .flac .m4a .m4b .m4v
+.mka .mkv .mov .mp2 .mp3 .mp4 .mpeg .mpg .mpga .oga .ogg .ogv .opus .spx .ts .wav .wave .weba
+.webm .wma .wmv
+""".split())
+
+# Input guard for every ffprobe/ffmpeg call: the upload is a local file, so only the
+# `file` protocol is allowed. Blocks http/tcp/ftp/data URLs a crafted container could
+# point at (SSRF) even if some demuxer tried to open one.
+INPUT_GUARD = ["-protocol_whitelist", "file"]
+
+
+def safe_suffix(filename: str | None) -> str:
+    """Extension to store an upload under: a known media suffix, else ".bin". Pure."""
+    name = (filename or "").replace("\\", "/").rsplit("/", 1)[-1]
+    dot = name.rfind(".")
+    suffix = name[dot:].lower() if dot > 0 else ""
+    return suffix if suffix in SAFE_SUFFIXES else ".bin"
 
 
 def build_normalize_args(src: str, dst: str, channel: str = "mix", enhance: bool = False,
-                         layout: str = "") -> list[str]:
-    """ffmpeg argv that decodes `src` (any container) to 16 kHz mono s16 WAV."""
+                         layout: str = "", max_seconds: float | None = None) -> list[str]:
+    """ffmpeg argv that decodes `src` (any container) to 16 kHz mono s16 WAV.
+
+    `max_seconds` caps the decoded length, so a container that hides its real
+    duration from ffprobe still cannot decode past the limit."""
     filters = [f for f in (channel_filter(channel, layout), ENHANCE_FILTER if enhance else None) if f]
     args = [config.FFMPEG_BIN, "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
-            "-i", src, "-vn", "-sn", "-dn", "-map", "0:a:0"]
+            *INPUT_GUARD, "-i", src, "-vn", "-sn", "-dn", "-map", "0:a:0"]
     if filters:
         args += ["-af", ",".join(filters)]
+    if max_seconds:
+        args += ["-t", f"{float(max_seconds):g}"]
     args += ["-ac", "1", "-ar", str(TARGET_SR), "-c:a", "pcm_s16le", "-f", "wav", dst]
     return args
 
 
+def check_decoded_duration(seconds: float, limit: float | None = None) -> None:
+    """Raise AudioTooLong when decoded audio exceeds STT_MAX_DURATION_SEC. Pure."""
+    limit = config.MAX_DURATION_SEC if limit is None else limit
+    if limit and seconds > limit:
+        raise AudioTooLong(
+            f"Audio is longer than the {limit / 3600:.2f} h limit (STT_MAX_DURATION_SEC)."
+        )
+
+
 def probe(path: str) -> AudioInfo:
-    cmd = [config.FFPROBE_BIN, "-v", "error", "-show_format", "-show_streams", "-of", "json", path]
+    cmd = [config.FFPROBE_BIN, "-v", "error", *INPUT_GUARD, "-show_format", "-show_streams", "-of", "json", path]
     try:
         out = subprocess.run(cmd, capture_output=True, check=True, timeout=120)
     except FileNotFoundError as exc:
@@ -169,10 +212,11 @@ def probe(path: str) -> AudioInfo:
     return parse_probe(json.loads(out.stdout or b"{}"))
 
 
-def normalize(src: str, dst: str, channel: str = "mix", enhance: bool = False, layout: str = "") -> None:
+def normalize(src: str, dst: str, channel: str = "mix", enhance: bool = False, layout: str = "",
+              max_seconds: float | None = None) -> None:
     try:
         subprocess.run(
-            build_normalize_args(src, dst, channel, enhance, layout),
+            build_normalize_args(src, dst, channel, enhance, layout, max_seconds),
             capture_output=True, check=True, timeout=config.FFMPEG_TIMEOUT_SEC,
         )
     except FileNotFoundError as exc:

@@ -1,0 +1,62 @@
+# Changelog
+
+All notable changes to semaje-stt. Versions follow [Semantic Versioning](https://semver.org);
+the HTTP contract is [contract.md](contract.md). Release flow: move the Unreleased
+entries under a new `## [X.Y.Z] - YYYY-MM-DD` heading, set `__version__` in
+`semaje_stt/__init__.py` and `version` in `pyproject.toml` to `X.Y.Z`, merge, then
+push tag `vX.Y.Z`. CI refuses a tag that does not match the code version.
+
+## [Unreleased]
+
+### Added
+- Opt-in Meta MMS-1b-all engine (CC-BY-NC-4.0) for `STT_MMS_LANGUAGES`, only with
+  `STT_ALLOW_NONCOMMERCIAL=true`; Kikuyu/Dholuo WAXAL eval (`make eval-waxal`).
+- `/health` and `/health/ready` report `warmup`, `unavailable` (why an engine is
+  missing, e.g. Linux arm64 images are Whisper-only) and `arch`.
+- `STT_TRANSCRIBE_TIMEOUT_SEC` (504 `timeout`), `STT_SHUTDOWN_GRACE_SEC`.
+- Contract error codes `invalid_request`, `invalid_channel`, `not_found`,
+  `method_not_allowed`, `timeout`; model-route codes documented.
+- One `transcribe.done` JSON log line per request with requestId, engine, model,
+  language, routing reason, audio seconds, latency and real-time factor.
+- CUDA image published as `ghcr.io/semajehq/semaje-stt:<version>-cuda`.
+- CI image smoke test: boots the image with a token set, waits for the Docker
+  healthcheck, transcribes a committed fixture on both engines, checks the
+  response shape, non-root user and graceful shutdown.
+- FLEURS eval fails on a >10% relative CER regression against the dated baseline.
+- Apache-2.0 `LICENSE`; images carry `org.opencontainers.image.licenses=Apache-2.0`.
+
+### Changed
+- `/health/ready` no longer requires the bearer token (compose and Docker
+  healthchecks call it without one; with a token set the stack never became healthy).
+- Readiness waits for every engine while warmup runs; `STT_WARMUP=false` is ready
+  once engines are installed.
+- Invalid `channel` is 400 `invalid_channel` (was 422 `audio_invalid`), checked
+  before the upload is stored. Request validation errors are 400 in the contract
+  shape (were FastAPI 422 `{detail}`).
+- 500 `internal` messages no longer include engine internals; details are logged.
+- Docs state counted coverage (1,693 listed, 1,674 routed, 7 measured) instead of
+  "1,600+ languages".
+
+### Fixed
+- Upload size limit is enforced while the body streams in, before Starlette spools
+  it to disk.
+- Duration limit also applies after decoding, so containers that under-report
+  their length cannot bypass `STT_MAX_DURATION_SEC`.
+- `DELETE /models/{backend}/{model}` and `/models/download` accept registry ids
+  only (`DELETE /models/faster-whisper/.` removed every Whisper model).
+- A cancelled or timed-out request keeps its concurrency slot until the engine
+  thread finishes, so `STT_MAX_CONCURRENCY` is a real bound.
+- Upload extension allowlist and `-protocol_whitelist file` stop playlist
+  uploads from making ffmpeg open other files or URLs.
+- Bearer token compared in constant time; caller `x-request-id` bounded to
+  128 safe characters.
+- All Omnilingual/fairseq2 calls run on one thread (model switching from the API).
+- A language no recognition engine lists (19 TTS-only registry entries) is refused
+  with 400 `unknown_language` instead of being sent to an engine that cannot know it.
+
+## [2.0.0] - 2026-10-12
+
+### Added
+- Standalone service split from the semaje monorepo: Whisper (faster-whisper or
+  whisper.cpp) plus Meta Omnilingual ASR (1,600+ languages) behind one HTTP
+  contract, per-language routing, any ffmpeg-decodable input, multi-arch CPU image.

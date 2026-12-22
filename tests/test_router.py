@@ -150,3 +150,37 @@ def test_mms_not_used_when_runtime_missing_or_no_language():
     d = route(lang("luo"), "auto", BOTH)
     assert not prefer_mms(d, lang("luo"), True, MMS_LANGS, mms_available=False)
     assert not prefer_mms(route(None, "auto", BOTH), None, True, MMS_LANGS, True)
+
+
+# Entries that come only from the MMS-TTS voice list (no Whisper code, not in Omnilingual's list).
+TTS_ONLY = ["ara_Arab", "sqi_Latn", "azj_Latn", "zlm_Latn", "kxv_Latn", "unr_Beng"]
+
+
+@pytest.mark.parametrize("code", TTS_ONLY)
+@pytest.mark.parametrize("policy", ["auto", "whisper", "omnilingual"])
+def test_language_without_any_recognition_engine_is_refused(code, policy):
+    """Regression: auto used to send these to Whisper with no language ("only covered by Whisper"),
+    and policy=whisper sent them to language-agnostic Omnilingual CTC."""
+    language = lang(code)
+    assert not language.whisper and not language.omnilingual, f"{code} gained an engine: update TTS_ONLY"
+    with pytest.raises(UnknownLanguage, match="no speech recognition engine"):
+        route(language, policy, BOTH)
+
+
+def test_every_registry_language_routes_to_an_engine_that_lists_it_or_is_refused():
+    """The coverage claim, checked for every entry: a route is only ever to an engine whose own
+    language list contains the language. (Routing, not accuracy.)"""
+    routed = refused = 0
+    for language in R.languages:
+        try:
+            d = route(language, "auto", BOTH)
+        except UnknownLanguage:
+            assert not language.whisper and not language.omnilingual
+            refused += 1
+            continue
+        if d.engine == "whisper":
+            assert language.whisper and d.language == language.whisper
+        else:
+            assert language.omnilingual and d.language == language.code
+        routed += 1
+    assert routed > 1600 and refused < 50
