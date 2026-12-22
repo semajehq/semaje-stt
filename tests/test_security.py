@@ -107,6 +107,63 @@ def test_chunked_oversize_upload_is_cut_off_while_streaming(client, monkeypatch)
     assert r.headers["x-request-id"] == r.json()["requestId"]
 
 
+def _asgi_upload(chunks: int, chunk: int, content_length: int | None = None):
+    """Drive BodyLimitMiddleware directly, the way uvicorn does: one receive() per chunk.
+    (TestClient buffers the whole request body first, so it cannot show when reading stops.)"""
+    import asyncio
+
+    pulled = []
+    sent = []
+    headers = [(b"content-type", b"multipart/form-data; boundary=b")]
+    if content_length is not None:
+        headers.append((b"content-length", str(content_length).encode()))
+    scope = {"type": "http", "path": "/transcribe", "headers": headers}
+
+    async def receive():
+        pulled.append(1)
+        return {"type": "http.request", "body": b"\0" * chunk, "more_body": len(pulled) < chunks}
+
+    async def send(message):
+        sent.append(message)
+
+    async def inner(_scope, recv, _send):
+        while (await recv()).get("more_body"):
+            pass
+
+    async def run():
+        try:
+            await stt_app.BodyLimitMiddleware(inner)(scope, receive, send)
+            return None
+        except stt_app.BodyTooLarge as exc:
+            return exc
+
+    return asyncio.run(run()), pulled, sent
+
+
+def test_body_limit_stops_reading_at_the_limit(monkeypatch):
+    """Launch item 4.3: a chunked 64 MB body against a 1 MB limit is cut off after about
+    2 MB (limit + multipart slack), not read to the end."""
+    monkeypatch.setattr(config, "MAX_UPLOAD_MB", 1)
+    chunk = 64 * 1024
+    exc, pulled, _ = _asgi_upload(chunks=1024, chunk=chunk)
+    assert isinstance(exc, stt_app.BodyTooLarge)
+    limit_chunks = stt_app.body_limit("/transcribe") // chunk
+    assert len(pulled) == limit_chunks + 1  # the first chunk past the limit raises
+
+
+def test_declared_oversize_body_is_refused_without_reading_a_byte(monkeypatch):
+    monkeypatch.setattr(config, "MAX_UPLOAD_MB", 1)
+    exc, pulled, sent = _asgi_upload(chunks=1, chunk=1, content_length=50 * 1024 ** 3)
+    assert exc is None and pulled == []
+    assert sent[0]["status"] == 413
+
+
+def test_body_within_the_limit_is_passed_through(monkeypatch):
+    monkeypatch.setattr(config, "MAX_UPLOAD_MB", 1)
+    exc, pulled, _ = _asgi_upload(chunks=8, chunk=64 * 1024)
+    assert exc is None and len(pulled) == 8
+
+
 def test_json_routes_have_a_small_body_limit(client):
     r = client.post("/models/activate", content=b"{" + b" " * (2 * 1024 * 1024) + b"}",
                     headers={"content-type": "application/json"})
