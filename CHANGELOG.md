@@ -23,6 +23,7 @@ push tag `vX.Y.Z`. CI refuses a tag that does not match the code version.
   healthcheck, transcribes a committed fixture on both engines, checks the
   response shape, non-root user and graceful shutdown.
 - FLEURS eval fails on a >10% relative CER regression against the dated baseline.
+- Apache-2.0 `LICENSE`; images carry `org.opencontainers.image.licenses=Apache-2.0`.
 
 ### Changed
 - `/health/ready` no longer requires the bearer token (compose and Docker
@@ -33,6 +34,8 @@ push tag `vX.Y.Z`. CI refuses a tag that does not match the code version.
   before the upload is stored. Request validation errors are 400 in the contract
   shape (were FastAPI 422 `{detail}`).
 - 500 `internal` messages no longer include engine internals; details are logged.
+- Docs state counted coverage (1,693 listed, 1,674 routed, 7 measured) instead of
+  "1,600+ languages".
 
 ### Fixed
 - Upload size limit is enforced while the body streams in, before Starlette spools
@@ -48,6 +51,8 @@ push tag `vX.Y.Z`. CI refuses a tag that does not match the code version.
 - Bearer token compared in constant time; caller `x-request-id` bounded to
   128 safe characters.
 - All Omnilingual/fairseq2 calls run on one thread (model switching from the API).
+- A language no recognition engine lists (19 TTS-only registry entries) is refused
+  with 400 `unknown_language` instead of being sent to an engine that cannot know it.
 
 ## [2.0.0] - 2026-10-12
 
