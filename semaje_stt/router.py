@@ -82,6 +82,16 @@ def route(
 
     has_w, has_o = "whisper" in available, "omnilingual" in available
 
+    # Some registry entries exist only because a text-to-speech voice list names them (MMS-TTS ids such
+    # as ara, sqi, azj). No recognition engine knows them. Refuse instead of sending the audio to an
+    # engine with no language (Whisper auto-detect, or language-agnostic Omnilingual CTC) and calling
+    # that support.
+    if language is not None and not language.whisper and not language.omnilingual:
+        raise UnknownLanguage(
+            f"{language.name} ({language.code}) is in the language list, but no speech recognition engine "
+            "supports it. Pick a related language or Detect automatically."
+        )
+
     if task == "translate":
         if not has_w:
             raise RuntimeError("Translation needs the Whisper engine, which is not available.")
