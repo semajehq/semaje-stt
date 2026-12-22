@@ -142,3 +142,38 @@ def test_docs_make_no_unqualified_catalog_size_claim(name):
     for line in DOCS[name].splitlines():
         if "1,600+" in line or "1600+" in line:
             assert "Meta lists" in line, f"{name}: {line.strip()}"
+
+
+def readiness_rows(text: str) -> list[list[str]]:
+    """Table rows of docs/launch-readiness.md as [num, item, status, evidence, fix]. Pure."""
+    rows = []
+    for line in text.splitlines():
+        if line.startswith("| ") and line[2:3].isdigit():
+            rows.append([c.strip() for c in line.strip().strip("|").split(" | ")])
+    return rows
+
+
+def test_every_open_launch_item_names_its_blocker():
+    """No launch-readiness row may be left open silently: a status still GAP must say why
+    in the Fix column; a DONE row must cite a test or the CI job that proves it."""
+    rows = readiness_rows(DOCS["launch-readiness.md"])
+    assert len(rows) >= 50
+    for num, _item, status, _evidence, fix in rows:
+        current = status.split(" (was")[0]
+        if current.startswith("GAP"):
+            assert fix and ("Blocked" in fix or "blocked" in fix or "see " in fix), f"{num}: GAP without a blocker"
+        if current.startswith("DONE"):
+            assert "test_" in fix or "see " in fix, f"{num}: DONE without a test"
+
+
+def test_tests_cited_in_launch_readiness_exist():
+    """A cited test name that was renamed or deleted would make the evidence a lie."""
+    defined = set()
+    for path in (ROOT / "tests").glob("test_*.py"):
+        defined |= set(re.findall(r"^def (test_\w+)", path.read_text(encoding="utf-8"), re.M))
+    cited = set()
+    for row in readiness_rows(DOCS["launch-readiness.md"]):
+        cited |= set(re.findall(r"(test_\w+)", row[4]))
+    cited -= {p.stem for p in (ROOT / "tests").glob("test_*.py")}  # file names, e.g. test_contract
+    missing = sorted(cited - defined)
+    assert cited and missing == [], f"launch-readiness.md cites tests that do not exist: {missing}"
