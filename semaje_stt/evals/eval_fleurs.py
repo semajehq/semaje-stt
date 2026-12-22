@@ -2,11 +2,19 @@
 
 Streams the first N test clips per language straight out of FLEURS' tar.gz
 (no full download), sends them to the RUNNING STT service as a black box, and
-scores WER and CER against FLEURS' normalized transcriptions. Thresholds live
-in fleurs_thresholds.json; the run fails if any language regresses past them.
+scores WER and CER against FLEURS' normalized transcriptions. Three gates, any
+failure exits 1:
+
+1. absolute: CER per language/engine <= fleurs_thresholds.json;
+2. baseline: CER <= dated baseline CER * (1 + --max-rel-regression), default 10%,
+   wherever the run is comparable (same language, engine policy, clip count and
+   serving engine:model). Non-comparable rows (other models, other N) print SKIP
+   and are held to the absolute thresholds only;
+3. routing: where both ran, `auto` must not lose to forced Whisper.
 
     make eval-fleurs                                                               # default set
     ... -m semaje_stt.evals.eval_fleurs --langs sw_ke,yo_ng --n 10 --engines auto,whisper
+    ... -m semaje_stt.evals.eval_fleurs --engines auto,whisper --max-rel-regression 0.10
     STT_URL=http://gpu-box:8011 ... -m semaje_stt.evals.eval_fleurs
 
 Writes data/observability/stt-fleurs-eval.json (published by the Signal Room).
@@ -66,6 +74,43 @@ def cer(ref: str, hyp: str) -> float:
     return edit_distance(r, h) / max(1, len(r))
 
 
+def latest_baseline() -> Path:
+    """Newest dated baseline (fleurs-baseline-YYYY-MM-DD.json) next to this file."""
+    found = sorted(HERE.glob("fleurs-baseline-*.json"))
+    if not found:
+        raise FileNotFoundError("no fleurs-baseline-*.json next to eval_fleurs.py")
+    return found[-1]
+
+
+def compare_to_baseline(rows: list[dict], baseline: list[dict], max_rel: float) -> list[dict]:
+    """Relative CER gate. Pure.
+
+    A row is comparable when the baseline has the same FLEURS config and engine
+    policy, the same clip count, and was served by the same engine:model set
+    (FLEURS clips are taken in a fixed order, so equal N means equal clips).
+    Fails when cer > baseline_cer * (1 + max_rel)."""
+    index = {(b["fleurs"], b["engine"]): b for b in baseline}
+    out = []
+    for row in rows:
+        base = index.get((row["fleurs"], row["engine"]))
+        check = {"fleurs": row["fleurs"], "engine": row["engine"], "cer": row["cer"],
+                 "baseline_cer": base["cer"] if base else None, "max_rel": max_rel}
+        if base is None:
+            check.update(status="skip", reason="no baseline row")
+        elif base.get("clips") != row.get("clips"):
+            check.update(status="skip", reason=f"clips {row.get('clips')} != baseline {base.get('clips')}")
+        elif sorted(base.get("served_by") or []) != sorted(row.get("served_by") or []):
+            check.update(status="skip", reason=f"served by {row.get('served_by')} != baseline {base.get('served_by')}")
+        else:
+            limit = base["cer"] * (1 + max_rel)
+            rel = (row["cer"] - base["cer"]) / base["cer"] if base["cer"] > 0 else (0.0 if row["cer"] == 0 else float("inf"))
+            check.update(limit=round(limit, 4), rel_change=round(rel, 4),
+                         status="pass" if row["cer"] <= limit + 1e-9 else "fail",
+                         reason=f"CER {row['cer']:.4f} vs baseline {base['cer']:.4f} ({rel:+.1%}, limit +{max_rel:.0%})")
+        out.append(check)
+    return out
+
+
 def fetch_clips(cfg: str, n: int) -> list[tuple[Path, str]]:
     """First n FLEURS test clips for a config, cached locally. Streams only what it needs."""
     out_dir = CACHE / cfg
@@ -117,7 +162,17 @@ def main(argv=None) -> int:
     ap.add_argument("--n", type=int, default=int(os.getenv("FLEURS_N", "5")))
     ap.add_argument("--engines", default="auto")
     ap.add_argument("--report", default=os.getenv("EVAL_REPORT_PATH", "data/observability/stt-fleurs-eval.json"))
+    ap.add_argument("--baseline", default=os.getenv("FLEURS_BASELINE", ""),
+                    help="baseline report (default: newest fleurs-baseline-*.json next to this file)")
+    ap.add_argument("--max-rel-regression", type=float,
+                    default=float(os.getenv("FLEURS_MAX_REL_REGRESSION", "0.10")),
+                    help="fail when CER exceeds baseline CER by more than this fraction (default 0.10)")
+    ap.add_argument("--require-baseline", action="store_true",
+                    default=os.getenv("FLEURS_REQUIRE_BASELINE", "") in ("1", "true"),
+                    help="fail when a row cannot be compared to the baseline (use for the periodic gate)")
     args = ap.parse_args(argv)
+    baseline_path = Path(args.baseline) if args.baseline else latest_baseline()
+    baseline_rows = json.loads(baseline_path.read_text(encoding="utf-8"))["results"]
 
     url = os.getenv("STT_URL", os.getenv("WHISPER_URL", "http://localhost:8011")).rstrip("/")
     token = os.getenv("STT_API_TOKEN", "")
@@ -164,7 +219,24 @@ def main(argv=None) -> int:
             failures.append({"fleurs": cfg, "check": "routing", "auto": runs["auto"]["cer"], "whisper": runs["whisper"]["cer"]})
             print(f"[FAIL] routing {cfg}: auto CER {runs['auto']['cer']:.3f} > whisper CER {runs['whisper']['cer']:.3f}")
 
-    report = {"dataset": "google/fleurs test", "clipsPerLanguage": args.n, "results": rows, "passed": not failures}
+    print(f"\nbaseline {baseline_path.name} (fail above +{args.max_rel_regression:.0%} relative CER):")
+    comparisons = compare_to_baseline(rows, baseline_rows, args.max_rel_regression)
+    for check in comparisons:
+        print(f"[{check['status'].upper()}] {check['fleurs']:7} engine={check['engine']:11} {check['reason']}")
+        if check["status"] == "fail":
+            failures.append({**check, "check": "baseline"})
+    compared = sum(1 for c in comparisons if c["status"] != "skip")
+    skipped = [c for c in comparisons if c["status"] == "skip"]
+    if args.require_baseline and skipped:
+        failures.extend({**c, "check": "baseline-missing"} for c in skipped)
+        print(f"[FAIL] --require-baseline: {len(skipped)} row(s) not comparable to the baseline")
+    elif rows and not compared:
+        print("note: no row was comparable to the baseline; only absolute thresholds applied")
+
+    report = {"dataset": "google/fleurs test", "clipsPerLanguage": args.n, "results": rows,
+              "baseline": {"file": baseline_path.name, "maxRelRegression": args.max_rel_regression,
+                           "compared": compared, "checks": comparisons},
+              "passed": not failures}
     Path(args.report).parent.mkdir(parents=True, exist_ok=True)
     Path(args.report).write_text(json.dumps(report, indent=2), encoding="utf-8")
     print(f"\nreport → {args.report}")
