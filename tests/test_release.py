@@ -1,4 +1,5 @@
 """Gate tests: release discipline, image definitions, committed fixture, no weights in git."""
+import os
 import re
 import subprocess
 import sys
@@ -54,7 +55,11 @@ def test_smoke_fixture_is_the_synthesized_tone():
 
 
 def test_no_model_weights_or_large_binaries_are_tracked():
-    files = subprocess.run(["git", "ls-files"], cwd=ROOT, capture_output=True, text=True, check=True).stdout.split()
+    # Strip GIT_* so a hook or worktree environment (GIT_DIR, GIT_INDEX_FILE) cannot point
+    # git at another repository.
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    files = subprocess.run(["git", "ls-files"], cwd=ROOT, capture_output=True, text=True, check=True,
+                           env=env).stdout.split()
     weights = [f for f in files if Path(f).suffix in (".bin", ".pt", ".pth", ".safetensors", ".onnx", ".gguf", ".ckpt")]
     big = [f for f in files if (ROOT / f).exists() and (ROOT / f).stat().st_size > 256 * 1024]
     assert weights == [] and big == []

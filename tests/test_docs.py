@@ -1,4 +1,5 @@
 """Gate tests: operator docs cannot drift from the code or the platform compose file."""
+import os
 import re
 from pathlib import Path
 
@@ -51,3 +52,54 @@ def test_readme_documents_operator_topics():
         assert heading in README
     assert "arm64" in README and "Whisper-only" in README
     assert "STT_ALLOW_NONCOMMERCIAL" in README and "CC-BY-NC-4.0" in README
+
+
+# The platform compose file, when the semajehq/semaje checkout sits next to this repo
+# (the documented layout) or SEMAJE_COMPOSE points at it. CI has only this repo, so
+# there the hard-coded COMPOSE_STT_ENV above is the contract.
+COMPOSE_FILE = Path(os.getenv("SEMAJE_COMPOSE", str(ROOT.parent / "semaje" / "docker-compose.yml")))
+
+
+def compose_service_block(text: str, service: str) -> str:
+    """The indented block of one top-level compose service. Pure; no YAML dependency."""
+    match = re.search(rf"^  {re.escape(service)}:\n((?:(?:    .*)?\n)*)", text, re.M)
+    assert match, f"service {service!r} not in compose file"
+    return match.group(1)
+
+
+def compose_env_names(block: str) -> set[str]:
+    """Keys of the service's `environment:` mapping. Pure."""
+    env = re.search(r"^    environment:\n((?:      .*\n)*)", block, re.M)
+    return set(re.findall(r"^      ([A-Z][A-Z0-9_]*):", env.group(1), re.M)) if env else set()
+
+
+SAMPLE_COMPOSE = """services:
+  stt:
+    image: ghcr.io/semajehq/semaje-stt:2.0.0
+    environment:
+      STT_ROUTING: ${STT_ROUTING:-auto}
+      STT_API_TOKEN: ${STT_API_TOKEN:-}
+
+    healthcheck:
+      test: ["CMD", "curl", "http://127.0.0.1:8011/health/ready"]
+  tts:
+    environment:
+      TTS_X: "1"
+"""
+
+
+def test_compose_parser():
+    block = compose_service_block(SAMPLE_COMPOSE, "stt")
+    assert compose_env_names(block) == {"STT_ROUTING", "STT_API_TOKEN"}
+    assert "/health/ready" in block and "TTS_X" not in block
+
+
+@pytest.mark.skipif(not COMPOSE_FILE.exists(), reason="platform compose file not checked out next to this repo")
+def test_platform_compose_matches_what_this_service_reads():
+    """Launch item 7.3: the real compose file sets exactly COMPOSE_STT_ENV on stt, every
+    one is read by the service, and its healthcheck uses the public readiness probe."""
+    block = compose_service_block(COMPOSE_FILE.read_text(encoding="utf-8"), "stt")
+    names = compose_env_names(block)
+    assert names == set(COMPOSE_STT_ENV), f"compose drifted: update COMPOSE_STT_ENV ({sorted(names ^ set(COMPOSE_STT_ENV))})"
+    assert names <= env_names_read_by_service()
+    assert "/health/ready" in block
