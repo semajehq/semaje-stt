@@ -6,9 +6,11 @@ and Meta Omnilingual ASR, chosen per request by router.route().
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import logging
 import os
+import re
 import shutil
 import tempfile
 import threading
@@ -16,22 +18,26 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, File, Form, Request, UploadFile
-from fastapi.concurrency import run_in_threadpool
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from . import config, metrics
-from .audio import AudioError, UploadTooLarge, normalize, probe, read_wav
+from . import __version__, config, metrics
+from .audio import (
+    TARGET_SR, AudioError, UploadTooLarge, channel_filter, check_decoded_duration, normalize, probe,
+    read_wav, safe_suffix,
+)
 from .diarization import diarize_segments
 from .engines import AudioInput, Engine, get_engine
 from .models import (
     WHISPER_BACKENDS, ENGINES, active_config, delete_model, download_model, hardware_info,
-    list_models, model_exists, omnilingual_available, save_active,
+    list_models, model_exists, omnilingual_available, omnilingual_unavailable_reason, save_active,
 )
 from .router import Decision, UnknownLanguage, prefer_mms, registry, route, whisper_strong
 
-VERSION = "2.0.0"
+VERSION = __version__
 
 
 # ── Logging ──────────────────────────────────────────────────────
@@ -76,8 +82,12 @@ class EngineHub:
         active = active_config()
         self.whisper: Engine | None = get_engine(active["whisper"]["backend"], active["whisper"]["model"])
         self.omnilingual: Engine | None = None
+        # family -> operator-facing reason it is missing (surfaced in /health and 400s)
+        self.unavailable: dict[str, str] = {}
         if config.OMNILINGUAL_ENABLED and omnilingual_available():
             self.omnilingual = get_engine("omnilingual", active["omnilingual"]["model"])
+        else:
+            self.unavailable["omnilingual"] = omnilingual_unavailable_reason() or "not installed"
         self.mms: Engine | None = None
         if config.ALLOW_NONCOMMERCIAL and mms_runtime_available():
             self.mms = get_engine("mms")
@@ -93,12 +103,13 @@ class EngineHub:
             raise RuntimeError(f"The {family} engine is not available on this host.")
         return engine
 
-    def disable(self, family: str) -> None:
+    def disable(self, family: str, reason: str = "failed to load") -> None:
         with self.lock:
             if family == "omnilingual":
                 self.omnilingual = None
             else:
                 self.whisper = None
+            self.unavailable[family] = reason
 
     def swap(self, engine: Engine) -> None:
         with self.lock:
@@ -106,6 +117,7 @@ class EngineHub:
                 self.omnilingual = engine
             else:
                 self.whisper = engine
+            self.unavailable.pop(engine.family, None)
 
     def describe(self) -> dict:
         with self.lock:
@@ -123,49 +135,186 @@ class EngineHub:
 hub = EngineHub()
 _slots = asyncio.Semaphore(config.MAX_CONCURRENCY)
 _inflight = 0
+# idle (lifespan not run) | running | done | off (STT_WARMUP=false: engines load lazily)
+_warmup_state = "idle"
+
+
+_BROKEN_RUNTIME_HINTS = ("shared object", "library", "sndfile", "dlopen", "undefined symbol")
+
+
+def is_broken_runtime(exc: BaseException) -> bool:
+    """A load error that will never succeed on retry (missing module or native library),
+    as opposed to a transient download/network/disk error. Pure.
+
+    Network errors are OSError subclasses too; disabling Omnilingual on one would
+    silently send Swahili to Whisper (CER 4.9% -> 24.3%) until the next restart."""
+    if isinstance(exc, ImportError):
+        return True
+    if isinstance(exc, (ConnectionError, TimeoutError)) or type(exc).__module__.startswith(("urllib", "requests")):
+        return False
+    return isinstance(exc, OSError) and any(h in str(exc).lower() for h in _BROKEN_RUNTIME_HINTS)
 
 
 def _warmup() -> None:
     """Load (and if needed download) every engine before traffic arrives, so no
     request ever blocks on a multi-GB model download. /health/ready stays false
     until at least one engine is loaded."""
-    for family in sorted(hub.available()) + (["mms"] if hub.mms is not None else []):
-        started = time.perf_counter()
-        try:
-            hub.get(family).load()
-            _log(logging.INFO, "warmup.done", engine=family, seconds=round(time.perf_counter() - started, 1))
-        except (ImportError, OSError) as exc:
-            # A broken runtime install (e.g. missing libsndfile) will never load: take the
-            # engine out of routing so requests degrade to the other engine instead of 500ing.
-            if family == "omnilingual":
-                hub.disable("omnilingual")
-            _log(logging.ERROR, "warmup.engine_disabled" if family == "omnilingual" else "warmup.failed",
-                 engine=family, error=str(exc))
-        except Exception as exc:  # noqa: BLE001 — transient (network, disk): the request path retries
-            _log(logging.WARNING, "warmup.failed", engine=family, error=str(exc))
+    global _warmup_state
+    _warmup_state = "running"
+    try:
+        for family in sorted(hub.available()) + (["mms"] if hub.mms is not None else []):
+            started = time.perf_counter()
+            try:
+                hub.get(family).load()
+                _log(logging.INFO, "warmup.done", engine=family, seconds=round(time.perf_counter() - started, 1))
+            except Exception as exc:  # noqa: BLE001
+                if not is_broken_runtime(exc):
+                    # Transient (network, disk): keep the engine; the request path retries the load.
+                    _log(logging.WARNING, "warmup.failed", engine=family, error=str(exc))
+                    continue
+                # A broken runtime install (e.g. missing libsndfile) will never load: take the
+                # engine out of routing so requests degrade to the other engine instead of 500ing.
+                if family == "omnilingual":
+                    hub.disable("omnilingual", f"runtime failed to load: {exc}")
+                _log(logging.ERROR, "warmup.engine_disabled" if family == "omnilingual" else "warmup.failed",
+                     engine=family, error=str(exc))
+    finally:
+        _warmup_state = "done"
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    if os.getenv("STT_WARMUP", "true").lower() == "true":
+    global _warmup_state
+    if config.WARMUP:
+        _warmup_state = "running"
         threading.Thread(target=_warmup, daemon=True).start()
+    else:
+        _warmup_state = "off"
     _log(logging.INFO, "stt.start", version=VERSION, engines=sorted(hub.available()),
-         routing=config.ROUTING, maxConcurrency=config.MAX_CONCURRENCY)
+         unavailable=dict(hub.unavailable), routing=config.ROUTING, maxConcurrency=config.MAX_CONCURRENCY,
+         auth="bearer" if config.API_TOKEN else "none", warmup=_warmup_state)
     yield
+    _log(logging.INFO, "stt.stop", inflight=_inflight)
 
 
 app = FastAPI(title="semaje STT", version=VERSION, lifespan=lifespan)
 
-PUBLIC_PATHS = {"/health/live", "/health"}
+# Orchestrator probes stay open so a compose/k8s healthcheck works without the token.
+# They expose engine names and readiness only, never transcripts or config secrets.
+PUBLIC_PATHS = {"/health/live", "/health", "/health/ready"}
+
+# Caller-supplied request ids are echoed into logs and headers: keep them short and plain.
+_REQUEST_ID_RE = re.compile(r"[A-Za-z0-9._:-]{1,128}")
+
+
+def request_id_from(header: str | None) -> str:
+    """The caller's x-request-id when it is sane, else a fresh one. Pure."""
+    if header and _REQUEST_ID_RE.fullmatch(header):
+        return header
+    return uuid.uuid4().hex
+
+
+def token_ok(authorization: str, token: str) -> bool:
+    """Constant-time bearer check so response timing leaks nothing about the token."""
+    return hmac.compare_digest(authorization.encode("utf-8"), f"Bearer {token}".encode("utf-8"))
+
+
+# ── Request body limits (enforced while the body streams in) ─────
+MULTIPART_SLACK = 1024 * 1024   # multipart boundaries + form fields around the audio
+JSON_BODY_LIMIT = 1024 * 1024   # every other route takes a tiny JSON body
+
+
+def body_limit(path: str) -> int:
+    if path == "/transcribe":
+        return config.MAX_UPLOAD_MB * 1024 * 1024 + MULTIPART_SLACK
+    return JSON_BODY_LIMIT
+
+
+class BodyTooLarge(HTTPException):
+    """An HTTPException so FastAPI's form parser re-raises it instead of turning it into a 400."""
+
+    def __init__(self):
+        super().__init__(status_code=413, detail=f"Upload exceeds {config.MAX_UPLOAD_MB} MB (STT_MAX_UPLOAD_MB).")
+
+
+class BodyLimitMiddleware:
+    """Rejects oversized bodies before they are buffered or spooled to disk.
+
+    Starlette's multipart parser writes the whole upload to a temp file before the
+    endpoint runs, so a size check in the endpoint is too late. This checks the
+    declared Content-Length up front and counts streamed bytes for chunked uploads."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers", [])}
+        state = scope.setdefault("state", {})
+        request_id = state.get("request_id") or request_id_from(headers.get("x-request-id"))
+        state["request_id"] = request_id
+        limit = body_limit(scope.get("path", ""))
+        declared = headers.get("content-length", "")
+        if declared.isdigit() and int(declared) > limit:
+            metrics.FAILURES.labels(code="upload_too_large").inc()
+            response = JSONResponse(
+                {"error": BodyTooLarge().detail, "code": "upload_too_large", "requestId": request_id},
+                status_code=413, headers={"x-request-id": request_id, "connection": "close"},
+            )
+            return await response(scope, receive, send)
+        seen = 0
+
+        async def limited_receive():
+            nonlocal seen
+            message = await receive()
+            if message["type"] == "http.request":
+                seen += len(message.get("body", b""))
+                if seen > limit:
+                    raise BodyTooLarge()
+            return message
+
+        await self.app(scope, limited_receive, send)
+
+
+@app.exception_handler(BodyTooLarge)
+async def _body_too_large(request: Request, exc: BodyTooLarge):
+    metrics.FAILURES.labels(code="upload_too_large").inc()
+    return _error(request, 413, exc.detail, "upload_too_large", headers={"connection": "close"})
+
+
+@app.exception_handler(RequestValidationError)
+async def _invalid_request(request: Request, exc: RequestValidationError):
+    """Missing/malformed fields: contract error shape, 400, not FastAPI's 422 {detail}."""
+    problems = "; ".join(
+        f"{'.'.join(str(p) for p in err.get('loc', ()) if p != 'body') or 'body'}: {err.get('msg', 'invalid')}"
+        for err in exc.errors()
+    )
+    return _error(request, 400, f"Invalid request: {problems}", "invalid_request")
+
+
+HTTP_CODES = {404: "not_found", 405: "method_not_allowed"}
+
+
+@app.exception_handler(StarletteHTTPException)
+async def _http_error(request: Request, exc: StarletteHTTPException):
+    code = HTTP_CODES.get(exc.status_code, "invalid_request" if exc.status_code == 400 else f"http_{exc.status_code}")
+    return _error(request, exc.status_code, str(exc.detail), code, headers=dict(exc.headers or {}))
+
+
+# Registered before request_context, so it runs INSIDE it (after auth). It must: an
+# exception raised from a receive() that passes through BaseHTTPMiddleware arrives
+# wrapped in an ExceptionGroup, which FastAPI turns into a generic 400.
+app.add_middleware(BodyLimitMiddleware)
 
 
 @app.middleware("http")
 async def request_context(request: Request, call_next):
-    request_id = request.headers.get("x-request-id") or uuid.uuid4().hex
+    request_id = getattr(request.state, "request_id", None) or request_id_from(request.headers.get("x-request-id"))
     request.state.request_id = request_id
     started = time.perf_counter()
     if config.API_TOKEN and request.url.path not in PUBLIC_PATHS:
-        if request.headers.get("authorization", "") != f"Bearer {config.API_TOKEN}":
+        if not token_ok(request.headers.get("authorization", ""), config.API_TOKEN):
             return JSONResponse({"error": "unauthorized", "code": "unauthorized", "requestId": request_id},
                                 status_code=401, headers={"x-request-id": request_id})
     response = await call_next(request)
@@ -179,8 +328,9 @@ async def request_context(request: Request, call_next):
 
 
 def _error(request: Request, status: int, message: str, code: str, **extra) -> JSONResponse:
-    headers = {"x-request-id": request.state.request_id, **extra.pop("headers", {})}
-    return JSONResponse({"error": message, "code": code, "requestId": request.state.request_id, **extra},
+    request_id = getattr(request.state, "request_id", None) or request_id_from(request.headers.get("x-request-id"))
+    headers = {"x-request-id": request_id, **extra.pop("headers", {})}
+    return JSONResponse({"error": message, "code": code, "requestId": request_id, **extra},
                         status_code=status, headers=headers)
 
 
@@ -190,9 +340,26 @@ def live():
     return {"ok": True}
 
 
+def is_ready(engines: dict, warmup: str, available: bool) -> bool:
+    """Readiness rule. Pure.
+
+    * warmup running: every engine must be loaded, so the stack does not start
+      while Omnilingual is still downloading and low-resource requests stall;
+    * warmup done (some engine may have failed, e.g. no network): any loaded engine;
+    * warmup off: engines load on first request, so installed is enough;
+    * idle (no lifespan, e.g. embedded): any loaded engine.
+    """
+    loaded = [e for e in engines.values() if e]
+    if warmup == "off":
+        return available
+    if warmup == "running":
+        return bool(loaded) and all(e["ready"] for e in loaded)
+    return any(e["ready"] for e in loaded)
+
+
 @app.get("/health/ready")
 def ready():
-    """Orchestrator readiness: 503 until at least one engine has its model loaded."""
+    """Orchestrator readiness: 503 until the engines are loaded (see is_ready)."""
     body = health()
     return body if body["ready"] else JSONResponse(body, status_code=503)
 
@@ -204,8 +371,15 @@ def health():
     return {
         "ok": bool(hub.available()),
         "version": VERSION,
-        "ready": any(e and e["ready"] for e in engines.values()),
+        "ready": is_ready(engines, _warmup_state, bool(hub.available())),
+        "warmup": _warmup_state,
         "engines": engines,
+        # installed but not loaded after warmup: requests retry the load; until then
+        # `auto` may serve a language on a weaker engine
+        "notLoaded": sorted(f for f, e in engines.items() if e and not e["ready"]) if _warmup_state == "done" else [],
+        # family -> why it is missing (e.g. Linux arm64 images are Whisper-only)
+        "unavailable": dict(hub.unavailable),
+        "arch": hardware_info()["arch"],
         "routing": config.ROUTING,
         "inflight": _inflight,
         "maxConcurrency": config.MAX_CONCURRENCY,
@@ -340,8 +514,12 @@ def _transcribe_blocking(src: str, workdir: str, language: str, task: str, diari
     t0 = time.perf_counter()
     info = probe(src)
     wav = os.path.join(workdir, "canonical.wav")
-    normalize(src, wav, channel=channel, enhance=enhance, layout=info.channel_layout)
+    # Decode at most one second past the limit: enough to detect an over-long file
+    # whose container under-reports its duration, without decoding all of it.
+    cap = config.MAX_DURATION_SEC + 1 if config.MAX_DURATION_SEC else None
+    normalize(src, wav, channel=channel, enhance=enhance, layout=info.channel_layout, max_seconds=cap)
     samples = read_wav(wav)
+    check_decoded_duration(len(samples) / TARGET_SR)
     audio = AudioInput(wav_path=wav, samples=samples)
     timings["decodeMs"] = round((time.perf_counter() - t0) * 1000, 1)
 
@@ -407,52 +585,115 @@ async def transcribe(
     channel: str = Form("mix"),
     enhance: bool = Form(False),
 ):
-    global _inflight
     if task not in ("transcribe", "translate"):
         return _error(request, 400, f"invalid task: {task}", "invalid_task")
     policy = (engine or config.ROUTING).strip().lower()
     if policy not in ("auto", "whisper", "omnilingual"):
         return _error(request, 400, f"invalid engine: {engine}", "invalid_engine")
+    request_id = request.state.request_id
+    started = time.perf_counter()
 
     workdir = tempfile.mkdtemp(prefix="semaje-stt-")
+    job_owns_workdir = False
     try:
-        suffix = os.path.splitext(audio.filename or "")[1][:12] or ".bin"
-        src = os.path.join(workdir, f"upload{suffix}")
-        await _save_upload(audio, src)
+        channel_filter(channel)  # reject a bad channel before saving the upload
+        src = os.path.join(workdir, f"upload{safe_suffix(audio.filename)}")
+        upload_bytes = await _save_upload(audio, src)
 
         try:
             await asyncio.wait_for(_slots.acquire(), timeout=config.QUEUE_TIMEOUT_SEC)
         except asyncio.TimeoutError:
             metrics.REJECTED.inc()
+            _log(logging.WARNING, "transcribe.busy", requestId=request_id, inflight=_inflight)
             return _error(request, 503, "STT is at capacity; retry shortly.", "busy",
                           headers={"Retry-After": "30"})
-        _inflight += 1
+        job_owns_workdir = True
         try:
-            payload = await run_in_threadpool(
+            payload = await run_bounded(
                 _transcribe_blocking, src, workdir, language, task, diarize, policy, channel, enhance,
+                cleanup=lambda: shutil.rmtree(workdir, ignore_errors=True), request_id=request_id,
+                timeout=config.TRANSCRIBE_TIMEOUT_SEC or None,
             )
-        finally:
-            _inflight -= 1
-            _slots.release()
-        payload["requestId"] = request.state.request_id
+        except asyncio.TimeoutError:
+            metrics.FAILURES.labels(code="timeout").inc()
+            _log(logging.WARNING, "transcribe.timeout", requestId=request_id,
+                 limitSec=config.TRANSCRIBE_TIMEOUT_SEC)
+            return _error(request, 504, f"Transcription exceeded {config.TRANSCRIBE_TIMEOUT_SEC:g} s "
+                          "(STT_TRANSCRIBE_TIMEOUT_SEC).", "timeout")
+        payload["requestId"] = request_id
+        audio_sec = float((payload.get("audio") or {}).get("duration") or payload.get("duration") or 0)
+        total = time.perf_counter() - started
+        _log(logging.INFO, "transcribe.done", requestId=request_id, engine=payload.get("engine"),
+             backend=payload.get("backend"), model=payload.get("model"),
+             language=payload.get("languageCode") or payload.get("language"),
+             requestedLanguage=language or None, task=task, policy=policy,
+             reason=(payload.get("routing") or {}).get("reason"),
+             container=(payload.get("audio") or {}).get("container"), uploadBytes=upload_bytes,
+             audioSec=round(audio_sec, 3), ms=round(total * 1000, 1),
+             rtf=round(total / audio_sec, 3) if audio_sec > 0 else None,
+             timings=payload.get("timings"), segments=len(payload.get("segments") or []))
         return payload
     except AudioError as exc:
         metrics.FAILURES.labels(code=exc.code).inc()
+        _log(logging.INFO, "transcribe.rejected", requestId=request_id, code=exc.code, error=exc.message)
         return _error(request, exc.status, exc.message, exc.code)
     except UnknownLanguage as exc:
         metrics.FAILURES.labels(code=exc.code).inc()
-        return _error(request, 400, str(exc), exc.code)
+        message = str(exc)
+        reason = hub.unavailable.get("omnilingual")
+        if reason and "Omnilingual" in message:
+            message = f"{message} Omnilingual is {reason}" if reason.startswith("not ") else f"{message} ({reason})"
+        _log(logging.INFO, "transcribe.rejected", requestId=request_id, code=exc.code, error=message)
+        return _error(request, 400, message, exc.code)
     except Exception as exc:  # noqa: BLE001 — surface a clean error to the caller
         metrics.FAILURES.labels(code="internal").inc()
-        _log(logging.ERROR, "transcribe.failed", requestId=request.state.request_id, error=str(exc))
-        return _error(request, 500, str(exc), "internal")
+        _log(logging.ERROR, "transcribe.failed", requestId=request_id,
+             error=str(exc), errorType=type(exc).__name__)
+        # Engine internals (paths, library messages) stay in the log, keyed by requestId.
+        return _error(request, 500, f"Transcription failed; see STT logs for requestId {request_id}.",
+                      "internal")
     finally:
-        shutil.rmtree(workdir, ignore_errors=True)
+        if not job_owns_workdir:
+            shutil.rmtree(workdir, ignore_errors=True)
+
+
+async def run_bounded(fn, *args, cleanup=None, request_id: str = "", timeout: float | None = None):
+    """Run `fn(*args)` on a worker thread. The caller already holds one `_slots` slot;
+    it is released when the THREAD finishes, not when this coroutine ends.
+
+    A cancelled request (client gone, shutdown) or a timeout stops the wait, but the
+    engine thread cannot be killed: releasing the slot at that point would let more
+    than STT_MAX_CONCURRENCY transcriptions run at once and exhaust RAM."""
+    global _inflight
+    _inflight += 1
+    job = asyncio.get_running_loop().run_in_executor(None, fn, *args)
+    waited = {"abandoned": False}
+
+    def finished(fut: asyncio.Future) -> None:
+        global _inflight
+        _inflight -= 1
+        _slots.release()
+        if cleanup:
+            cleanup()
+        if waited["abandoned"] and not fut.cancelled():
+            exc = fut.exception()  # also marks it retrieved, so asyncio does not warn
+            _log(logging.INFO, "transcribe.abandoned_job_finished", requestId=request_id,
+                 error=str(exc) if exc else None)
+
+    job.add_done_callback(finished)
+    try:
+        return await asyncio.wait_for(asyncio.shield(job), timeout)
+    except (asyncio.CancelledError, asyncio.TimeoutError):
+        waited["abandoned"] = True
+        raise
 
 
 def main():
     import uvicorn
-    uvicorn.run(app, host=config.HOST, port=config.PORT, log_level="warning")
+    # SIGTERM: uvicorn stops accepting, waits up to STT_SHUTDOWN_GRACE_SEC for in-flight
+    # requests, then exits. Give the container a matching stop_grace_period.
+    uvicorn.run(app, host=config.HOST, port=config.PORT, log_level="warning",
+                timeout_graceful_shutdown=config.SHUTDOWN_GRACE_SEC)
 
 
 if __name__ == "__main__":

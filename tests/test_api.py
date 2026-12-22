@@ -129,7 +129,7 @@ def test_translate_task(client):
     ("task", "summarize", "invalid_task"),
     ("engine", "gpt", "invalid_engine"),
     ("language", "klingon", "unknown_language"),
-    ("channel", "center", "audio_invalid"),
+    ("channel", "center", "invalid_channel"),
 ])
 def test_bad_parameters_are_400_class(client, field, value, code):
     r = client.post("/transcribe", files=_audio(), data={field: value})
@@ -195,7 +195,8 @@ def test_engine_error_is_500_with_request_id(client):
     stt_app.hub.whisper = Boom()
     r = client.post("/transcribe", files=_audio(), data={"language": "en"}, headers={"x-request-id": "req-123"})
     assert r.status_code == 500
-    assert r.json() == {"error": "model exploded", "code": "internal", "requestId": "req-123"}
+    assert r.json()["code"] == "internal" and r.json()["requestId"] == "req-123"
+    assert "model exploded" not in r.json()["error"]  # details stay in the log
 
 
 def test_omnilingual_missing_degrades_gracefully(client):

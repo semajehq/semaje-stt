@@ -79,6 +79,14 @@ FFMPEG_TIMEOUT_SEC = _int("STT_FFMPEG_TIMEOUT_SEC", 1800)
 # and then get 503 + Retry-After instead of piling up and exhausting RAM.
 MAX_CONCURRENCY = _int("STT_MAX_CONCURRENCY", 1)
 QUEUE_TIMEOUT_SEC = float(_env("STT_QUEUE_TIMEOUT_SEC", "300"))
+# Max seconds one transcription may run before the caller gets 504 `timeout`. 0 = no
+# limit (default: CPU speed varies 50x across models and hosts). The engine thread is
+# not killable, so the concurrency slot stays held until it actually finishes.
+TRANSCRIBE_TIMEOUT_SEC = float(_env("STT_TRANSCRIBE_TIMEOUT_SEC", "0"))
+# On SIGTERM: stop accepting, wait this long for in-flight requests, then exit.
+SHUTDOWN_GRACE_SEC = float(_env("STT_SHUTDOWN_GRACE_SEC", "30"))
+# Load every engine at startup (recommended); false loads each on its first request.
+WARMUP = _bool("STT_WARMUP", True)
 # Optional shared secret. When set, every route except liveness requires
 # `Authorization: Bearer <token>`.
 API_TOKEN = _env("STT_API_TOKEN", "")
