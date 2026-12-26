@@ -249,3 +249,13 @@ def test_a_background_download_reports_progress_failure_and_success(client, stor
     failed = settle()
     assert failed["download"]["state"] == "failed" and "switched off" in failed["download"]["error"]
     assert client.post("/models/download", json={**pick, "model": "nope"}).status_code == 400
+
+
+def test_whisper_cpp_is_only_offered_where_its_program_exists(client, tmp_path, monkeypatch):
+    def offered():
+        return {m["available"] for m in client.get("/models").json()["models"] if m["backend"] == "whisper.cpp"}
+    monkeypatch.setattr(config, "WHISPER_CPP_BIN", str(tmp_path / "whisper-cli"))
+    assert offered() == {False}
+    assert use(client, "base", backend="whisper.cpp").json()["code"] == "engine_unavailable"
+    (tmp_path / "whisper-cli").touch()
+    assert offered() == {True}

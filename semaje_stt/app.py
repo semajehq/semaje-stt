@@ -35,7 +35,7 @@ from .models import (
     WHISPER_BACKENDS, ENGINES, active_config, active_diarization, delete_model, download_model, hardware_info,
     is_installed, list_models, model_exists, model_language, model_spec, omnilingual_available,
     omnilingual_unavailable_reason, save_active, start_download,
-    stop_using,
+    stop_using, whisper_cpp_available,
 )
 from .router import DETECT_MIN_PROB, Decision, UnknownLanguage, prefer_mms, registry, route, whisper_strong
 
@@ -530,6 +530,8 @@ def activate(req: ActivateRequest, request: Request):
         return {"ok": True, "active": None}
     if req.backend == "omnilingual" and not omnilingual_available():
         return _error(request, 400, "omnilingual-asr is not installed on this host", "engine_unavailable")
+    if req.backend == "whisper.cpp" and not whisper_cpp_available():
+        return _error(request, 400, "the whisper.cpp program is not installed on this host", "engine_unavailable")
     if (req.backend == "diarization" or model_language(req.backend, req.model)) \
             and not is_installed(req.backend, req.model):
         return _error(request, 400, "download this model before using it", "model_activate_failed")

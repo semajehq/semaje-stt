@@ -21,6 +21,8 @@ push tag `vX.Y.Z`. CI refuses a tag that does not match the code version.
 - whisper.cpp files come from a fixed commit and are checked by SHA-256. An interrupted download no
   longer counts as installed.
 - With `HF_HUB_OFFLINE` set, a download explains that downloads are switched off.
+- whisper.cpp models are listed as unavailable when its program is missing. They used to be offered for
+  download although nothing could run them.
 - `STT_WHISPER_MODEL` must name a general model.
 
 ## [2.2.0] - 2026-12-27

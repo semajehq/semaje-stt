@@ -122,7 +122,8 @@ curl -X POST localhost:8011/models/activate -H 'Content-Type: application/json' 
 Semaje has not measured the accuracy of any of them. Each one in use also takes its own memory.
 Kinyarwanda needs its language chosen: Whisper cannot detect it.
 
-whisper.cpp also has compressed copies (`base-q5_1` to `large-v3-q5_0`): about a third of the size,
+whisper.cpp needs its own program (`WHISPER_CPP_BIN`), which the images do not include; without it
+its models are listed as unavailable. It also has compressed copies (`base-q5_1` to `large-v3-q5_0`): about a third of the size,
 slightly less exact.
 
 To be listed, a model must allow commercial use, need no account, and come in a format the engine

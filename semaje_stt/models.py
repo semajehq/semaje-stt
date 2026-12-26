@@ -343,6 +343,10 @@ def omnilingual_unavailable_reason() -> str | None:
     return "omnilingual-asr is not installed (pip install -r requirements-omnilingual.txt)"
 
 
+def whisper_cpp_available() -> bool:
+    return os.path.exists(config.WHISPER_CPP_BIN)
+
+
 def omnilingual_available() -> bool:
     try:
         import importlib.util
@@ -373,7 +377,7 @@ def list_models() -> list[dict]:
                 "installed": is_installed(backend, item["id"]),
                 "cachedBytes": cache_size(model_path(backend, item["id"])),
                 "active": active["languages"].get(language) == pick if language else active["whisper"] == pick,
-                "available": True,
+                "available": backend != "whisper.cpp" or whisper_cpp_available(),
             })
     omni_ok = omnilingual_available()
     for item in OMNILINGUAL_MODELS:
