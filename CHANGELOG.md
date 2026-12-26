@@ -8,6 +8,23 @@ push tag `vX.Y.Z`. CI refuses a tag that does not match the code version.
 
 ## [Unreleased]
 
+## [2.3.0] - 2026-12-27
+
+### Added
+- 25 more models to download from Hugging Face: Whisper `large-v2`; English, Swedish, Hebrew,
+  Japanese and Kinyarwanda models; compressed and English whisper.cpp files; four speaker models.
+- Single-language models work next to the general model and only get their own language.
+  `POST /models/activate` takes `use: false` to stop; `/health` has `languageModels`.
+- Background downloads: `POST /models/download` with `wait: false`; `GET /models` shows progress and failures.
+
+### Changed
+- whisper.cpp files come from a fixed commit and are checked by SHA-256. An interrupted download no
+  longer counts as installed.
+- With `HF_HUB_OFFLINE` set, a download explains that downloads are switched off.
+- whisper.cpp models are listed as unavailable when its program is missing. They used to be offered for
+  download although nothing could run them.
+- `STT_WHISPER_MODEL` must name a general model.
+
 ## [2.2.0] - 2026-12-27
 
 ### Added

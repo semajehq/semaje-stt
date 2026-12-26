@@ -106,6 +106,7 @@ disconnects or times out, so at most `STT_MAX_CONCURRENCY` transcriptions ever r
 
 - `GET /languages?q=&engine=`: registry rows with `engines` (installed engines that cover it), `whisperStrong`, `translate`.
 - `GET /models`: Whisper + Omnilingual model registry with license, size, install state, hardware recommendation; `activeByFamily`.
+  A Whisper row with `language` (ISO 639-3) and `languageName` knows only that language.
 - `POST /models/download` · `POST /models/activate` `{backend, model}` · `DELETE /models/{backend}/{model}`.
   Only registry ids are accepted (`backend` one of `faster-whisper`, `whisper.cpp`,
   `omnilingual`, `diarization`), so no request can name a filesystem path. Errors (400):
@@ -114,12 +115,20 @@ disconnects or times out, so at most `STT_MAX_CONCURRENCY` transcriptions ever r
   unknown ids and the active model). Protect these with `STT_API_TOKEN` on any
   shared network. Speaker models (`diarization`): the first one downloaded is put in
   use; the one in use may be deleted, and another downloaded one takes over.
+  `POST /models/download` answers when the files are in place; with `"wait": false` it answers 202
+  at once. Either way `GET /models` rows carry `download`: null, or `{state, error, doneBytes,
+  totalBytes}` with `state` `downloading` or `failed` for downloads started with `wait: false`.
+  Single-language models: activating one adds it for its language and leaves the general model
+  in place; `activeByFamily.languages` lists them. `{"use": false}` on activate stops using it
+  (`active` is null), and so does deleting it. `routing.reason` names it when it was used.
+  With `HF_HUB_OFFLINE=1`, download answers `model_download_failed` and says so.
 - `GET /health` (always 200, informational): `ok`, `ready`, `warmup`
   (`idle` · `running` · `done` · `off`), `engines` (per family `{backend, model, ready}`
   or `null`), `unavailable` (family to the reason it is missing, e.g. Linux arm64
   images are Whisper-only because fairseq2 has no arm64 wheels), `notLoaded`
   (installed engines that failed to load during warmup, e.g. no network; requests
-  retry the load, and only a missing native library or module disables an engine), `arch`, `diarization` (`{model}` in use, or null),
+  retry the load, and only a missing native library or module disables an engine), `arch`, `diarization` (`{model}` in use, or null), `languageModels`
+  (ISO 639-3 to `{backend, model, ready}` for single-language models in use),
   `inflight`, `maxConcurrency`, `version`, plus v1 `backend`/`model`/`device`/`computeType`.
 - `GET /health/ready`: same body; 200 when ready, else 503. While warmup runs,
   every installed engine must be loaded; after warmup, any loaded engine is

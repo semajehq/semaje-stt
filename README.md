@@ -12,7 +12,7 @@ Accuracy is measured for **7 languages** (tables below and in semaje's
 accuracy is known.
 
 ```bash
-docker run -p 8011:8011 -v semaje-models:/models ghcr.io/semajehq/semaje-stt:2.2.0
+docker run -p 8011:8011 -v semaje-models:/models ghcr.io/semajehq/semaje-stt:2.3.0
 curl -F audio=@meeting.m4a -F language=sw http://localhost:8011/transcribe
 ```
 
@@ -80,13 +80,13 @@ audio per concurrent request (decoded 16 kHz float32 samples are held in memory)
 `GET /models` lists every model with its license, disk, RAM and VRAM needs and a
 recommendation for the host it runs on. Model sizes: Whisper tiny 75 MB to
 large-v3 3.1 GB; Omnilingual CTC-300M 1.3 GB, CTC-1B 3.9 GB, LLM-300M 6.5 GB,
-LLM-1B 9.1 GB (see `semaje_stt/models.py`).
+LLM-1B 9.1 GB (see `semaje_stt/models.py` and `semaje_stt/catalog.py`).
 
 ### Model choices
 
 - **Whisper** (MIT): strong on ~30 high-resource languages (`STT_WHISPER_STRONG`),
   word timestamps, translation to English. `base` is the CPU default; `large-v3-turbo`
-  on a GPU.
+  on a GPU. `large-v2` is there for recordings where v3 invents words in silences.
 - **Omnilingual ASR** (Apache-2.0): Meta lists 1,600+ languages for the model;
   1,642 registry entries route here by default. `auto` routing sends every
   language Whisper is not strong at here. CTC cards are fast and language-agnostic;
@@ -96,6 +96,39 @@ LLM-1B 9.1 GB (see `semaje_stt/models.py`).
 - Switch at runtime with `POST /models/activate`; the choice persists in
   `/models/.semaje-active.json` and **wins over the env vars** on later starts.
   Delete that file (or activate again) to go back to the env defaults.
+
+#### Models that know one language
+
+These run next to the general Whisper model and get only recordings in their own language: the
+language in the request, or one detected with at least 60% confidence. Everything else, and
+translation, stays where it was. Several can be in use, one per language.
+
+| language | models | download |
+|---|---|---|
+| English | `tiny.en`, `base.en`, `small.en`, `medium.en` | 78 MB to 1.5 GB |
+| English, faster | `distil-small.en`, `distil-medium.en`, `distil-large-v3.5` | 336 MB to 1.5 GB |
+| Swedish | `kb-whisper-small`, `kb-whisper-large` | 488 MB, 3.1 GB |
+| Hebrew | `ivrit-large-v3-turbo` | 1.6 GB |
+| Japanese | `kotoba-whisper-v2` | 1.5 GB |
+| Kinyarwanda | `kinyarwanda-large-v3-turbo` | 1.6 GB |
+
+```bash
+curl -X POST localhost:8011/models/download -H 'Content-Type: application/json' \
+  -d '{"backend":"faster-whisper","model":"base.en"}'
+curl -X POST localhost:8011/models/activate -H 'Content-Type: application/json' \
+  -d '{"backend":"faster-whisper","model":"base.en"}'          # "use": false stops using it
+```
+
+Semaje has not measured the accuracy of any of them. Each one in use also takes its own memory.
+Kinyarwanda needs its language chosen: Whisper cannot detect it.
+
+whisper.cpp needs its own program (`WHISPER_CPP_BIN`), which the images do not include; without it
+its models are listed as unavailable. It also has compressed copies (`base-q5_1` to `large-v3-q5_0`): about a third of the size,
+slightly less exact.
+
+To be listed, a model must allow commercial use, need no account, and come in a format the engine
+reads as is. That leaves out, for example, `Sunbird/faster-whisper-51-african-languages`
+(Apache-2.0, but its author asks for a signed-in Hugging Face account).
 
 ### Environment variables
 
@@ -118,6 +151,7 @@ LLM-1B 9.1 GB (see `semaje_stt/models.py`).
 | `STT_MMS_LANGUAGES` | `kik,luo` | ISO 639-3 codes MMS serves when allowed |
 | `STT_MMS_MODEL` · `STT_MMS_CACHE` | `facebook/mms-1b-all` · HF default | MMS weights and cache dir |
 | `STT_MODEL_DIR` | `/models` in images | model cache (aliases `WHISPER_MODEL_DIR`, `HF_HOME`) |
+| `HF_HUB_OFFLINE` | empty | `1` switches off downloads from Hugging Face; models already on disk keep working |
 | `STT_WARMUP` | `true` | load every engine at startup; readiness waits for them |
 | `STT_API_TOKEN` | empty | when set, every route except `/health*` needs `Authorization: Bearer` |
 | `STT_MAX_UPLOAD_MB` | `2048` | request body limit, enforced while it streams |
@@ -179,7 +213,11 @@ curl -F audio=@meeting.mp3 -F diarize=true -F speakers=2 localhost:8011/transcri
 | `wespeaker-resnet34` | 33 MB | CC-BY-4.0 | yes |
 | `3dspeaker-campplus-zh-en` | 34 MB | Apache-2.0 | no |
 | `nemo-titanet-large` | 107 MB | CC-BY-4.0 | no |
+| `wespeaker-resnet152` | 85 MB | CC-BY-4.0 | no |
+| `wespeaker-resnet221` | 101 MB | CC-BY-4.0 | no |
 | `wespeaker-resnet293` | 120 MB | CC-BY-4.0 | no |
+| `3dspeaker-eres2net-en` | 33 MB | Apache-2.0 | no |
+| `3dspeaker-eres2netv2-zh` | 78 MB | Apache-2.0 | no |
 
 The first model downloaded is used; `POST /models/activate` switches. Send `speakers` when you know
 how many people talk: guessing the count is the most common mistake. Without a speaker model the
