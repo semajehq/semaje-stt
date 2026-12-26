@@ -37,7 +37,8 @@ text-to-speech voices, e.g. `ara_Arab`, `sqi_Latn`) is refused with 400
 | `language` | no | any registry form: `sw`, `swa`, `swh`, `swh_Latn`, `sw-KE`, `Swahili`. Omit/`auto` to detect |
 | `task` | no | `transcribe` (default) or `translate` |
 | `engine` | no | `auto` (default `STT_ROUTING`) · `whisper` · `omnilingual` |
-| `diarize` | no | local pyannote when installed, else `single-speaker-fallback` |
+| `diarize` | no | label who speaks, with the speaker model in use (see `diarization` below) |
+| `speakers` | no | how many people speak, 1-20; 0 (default) works it out |
 | `channel` | no | `mix` (default; dialogue-weighted for 5.1/7.1) · `left` · `right` · channel index |
 | `enhance` | no | high-pass + FFT denoise + dynamic loudness for noisy/quiet recordings |
 
@@ -74,9 +75,14 @@ Response `200`:
 `language` keeps v1 semantics (Whisper code when one exists, else the canonical
 code). Whisper segments additionally carry `confidence` (0..1) and `words`
 `[{start,end,word,probability}]`. Silent or zero-length audio returns
-`text: ""`, `segments: []` with 200. With `diarize=true` the response also
-carries `diarizationBackend` (`pyannote` or `single-speaker-fallback`) and
-segments may carry `speaker`.
+`text: ""`, `segments: []` with 200. With `diarize=true` the
+response also carries `diarization`: `{backend, model, speakers, reason?}`.
+`backend` is `sherpa-onnx` (a model from `GET /models`), `pyannote` (operator
+install) or `none`, in which case segments carry no `speaker` and `reason` says
+why (no speaker model, or detection failed; the transcript is still returned).
+`diarizationBackend` repeats `backend`. Otherwise every segment carries
+`speaker` (`"Speaker 1"`, `"Speaker 2"`... in order of first voice), and a
+segment is split where the speaker changes.
 
 Errors, on every route: `{ "error", "code", "requestId" }` (never FastAPI's
 `{ "detail" }`).
@@ -102,17 +108,18 @@ disconnects or times out, so at most `STT_MAX_CONCURRENCY` transcriptions ever r
 - `GET /models`: Whisper + Omnilingual model registry with license, size, install state, hardware recommendation; `activeByFamily`.
 - `POST /models/download` · `POST /models/activate` `{backend, model}` · `DELETE /models/{backend}/{model}`.
   Only registry ids are accepted (`backend` one of `faster-whisper`, `whisper.cpp`,
-  `omnilingual`), so no request can name a filesystem path. Errors (400):
+  `omnilingual`, `diarization`), so no request can name a filesystem path. Errors (400):
   `unknown_model`, `engine_unavailable`, `model_activate_failed` (activate),
   `model_download_failed` (download), `model_delete_failed` (delete, including
   unknown ids and the active model). Protect these with `STT_API_TOKEN` on any
-  shared network.
+  shared network. Speaker models (`diarization`): the first one downloaded is put in
+  use; the one in use may be deleted, and another downloaded one takes over.
 - `GET /health` (always 200, informational): `ok`, `ready`, `warmup`
   (`idle` · `running` · `done` · `off`), `engines` (per family `{backend, model, ready}`
   or `null`), `unavailable` (family to the reason it is missing, e.g. Linux arm64
   images are Whisper-only because fairseq2 has no arm64 wheels), `notLoaded`
   (installed engines that failed to load during warmup, e.g. no network; requests
-  retry the load, and only a missing native library or module disables an engine), `arch`,
+  retry the load, and only a missing native library or module disables an engine), `arch`, `diarization` (`{model}` in use, or null),
   `inflight`, `maxConcurrency`, `version`, plus v1 `backend`/`model`/`device`/`computeType`.
 - `GET /health/ready`: same body; 200 when ready, else 503. While warmup runs,
   every installed engine must be loaded; after warmup, any loaded engine is

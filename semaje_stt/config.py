@@ -61,6 +61,17 @@ MMS_MODEL = _env("STT_MMS_MODEL", "facebook/mms-1b-all")
 MMS_LANGUAGES = frozenset(c.strip() for c in _env("STT_MMS_LANGUAGES", "kik,luo").split(",") if c.strip())
 MMS_CACHE = _env("STT_MMS_CACHE", "")
 
+# ── Speaker diarization ──────────────────────────────────────────
+# A model id from GET /models (backend diarization) to download and use at startup. Empty:
+# none until someone picks one with POST /models/download.
+DIARIZATION_MODEL = _env("STT_DIARIZATION_MODEL", "")
+# How different two voices must be to count as two people (0-1). Lower finds more speakers.
+# 0 = the value chosen for each model. Ignored when a request gives the number of speakers.
+DIARIZATION_THRESHOLD = float(_env("STT_DIARIZATION_THRESHOLD", "0"))
+DIARIZATION_THREADS = _int("STT_DIARIZATION_THREADS", min(4, os.cpu_count() or 1))
+# Used only when pyannote.audio is installed and no model above is.
+PYANNOTE_MODEL = _env("PYANNOTE_MODEL", "pyannote/speaker-diarization-3.1")
+
 # ── Routing ──────────────────────────────────────────────────────
 # auto        → strong Whisper languages go to Whisper, everything else to Omnilingual
 # whisper     → always Whisper

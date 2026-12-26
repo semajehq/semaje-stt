@@ -12,7 +12,7 @@ Accuracy is measured for **7 languages** (tables below and in semaje's
 accuracy is known.
 
 ```bash
-docker run -p 8011:8011 -v semaje-models:/models ghcr.io/semajehq/semaje-stt:2.1.0
+docker run -p 8011:8011 -v semaje-models:/models ghcr.io/semajehq/semaje-stt:2.2.0
 curl -F audio=@meeting.m4a -F language=sw http://localhost:8011/transcribe
 ```
 
@@ -130,7 +130,10 @@ LLM-1B 9.1 GB (see `semaje_stt/models.py`).
 | `STT_SHUTDOWN_GRACE_SEC` | `30` | on SIGTERM, wait this long for in-flight requests |
 | `STT_LOG_LEVEL` | `INFO` | JSON logs on stderr |
 | `STT_HOST` · `STT_PORT` | `0.0.0.0` · `8011` | listen address (aliases `WHISPER_HOST`, `WHISPER_PORT`) |
-| `PYANNOTE_MODEL` · `HF_TOKEN` | `pyannote/speaker-diarization-3.1` | diarization (optional `requirements-diarization.txt`) |
+| `STT_DIARIZATION_MODEL` | empty | speaker model to download and use at startup, e.g. `wespeaker-campplus`; empty: none until one is downloaded |
+| `STT_DIARIZATION_THRESHOLD` | `0` (per model) | 0-1; lower finds more speakers. Ignored when the request gives `speakers` |
+| `STT_DIARIZATION_THREADS` | up to `4` | CPU threads for speaker detection |
+| `PYANNOTE_MODEL` · `HF_TOKEN` | `pyannote/speaker-diarization-3.1` | used only when `pyannote.audio` is installed (`requirements-diarization.txt`) and no speaker model above is |
 | `NVIDIA_VISIBLE_DEVICES` | set by the NVIDIA runtime | GPU hint for `GET /models` recommendations |
 
 Eval-only: `STT_URL` (legacy `WHISPER_URL`), `EVAL_REPORT_PATH`, `EVAL_WER_THRESHOLD`, `FLEURS_N`,
@@ -151,11 +154,42 @@ proxy in front. Give the container a `stop_grace_period` at least
 | `make eval-fleurs` | real speech, 6 languages x 5 FLEURS clips, against a running service | absolute CER per language (`evals/fleurs_thresholds.json`), **and** no more than +10% relative CER vs the newest `evals/fleurs-baseline-*.json` where comparable (same N, same engine:model), and `auto` never worse than forced Whisper |
 | `make eval-fleurs ARGS="--engines auto,whisper --require-baseline"` | periodic run | as above; also fails if a row cannot be compared to the baseline |
 | `make eval-waxal` | Kikuyu/Dholuo on WAXAL | `evals/waxal_thresholds.json` |
+| `make eval-diarization` | speech credited to the wrong person, on stitched conversations with known speakers | error <= 0.15 with the speaker count given |
 | `make eval` | English smoke with macOS `say` | worst WER <= `EVAL_WER_THRESHOLD` (0.20) |
 
 Exit code 1 on any failure; the JSON report (`EVAL_REPORT_PATH`) lists every check.
 After an intentional model upgrade, run the eval, review it, and commit the report
 as a new dated `fleurs-baseline-YYYY-MM-DD.json`.
+
+### Who said what (diarization)
+
+Speaker labels need a speaker model. None ships in the image; pick one from `GET /models`
+(`backend: "diarization"`) and download it. No account or token is needed, and files are checked
+against a pinned SHA-256.
+
+```bash
+curl -X POST localhost:8011/models/download -H 'Content-Type: application/json' \
+  -d '{"backend":"diarization","model":"wespeaker-campplus"}'
+curl -F audio=@meeting.mp3 -F diarize=true -F speakers=2 localhost:8011/transcribe
+```
+
+| model | download | license | tested here |
+|---|---|---|---|
+| `wespeaker-campplus` (recommended) | 35 MB | CC-BY-4.0 | yes |
+| `wespeaker-resnet34` | 33 MB | CC-BY-4.0 | yes |
+| `3dspeaker-campplus-zh-en` | 34 MB | Apache-2.0 | no |
+| `nemo-titanet-large` | 107 MB | CC-BY-4.0 | no |
+| `wespeaker-resnet293` | 120 MB | CC-BY-4.0 | no |
+
+The first model downloaded is used; `POST /models/activate` switches. Send `speakers` when you know
+how many people talk: guessing the count is the most common mistake. Without a speaker model the
+transcript has no speakers and `diarization.reason` says why.
+
+Measured 2026-12-27 on an Apple M4 CPU, 6 stitched conversations of 2 to 4 synthetic macOS voices
+(207 s in all, no overlapping speech, so a best case): CAM++ gave 6-13% of speech to the wrong
+person or to nobody and counted the speakers right in 6 of 6; ResNet34 4-13% and 6 of 6. On one real
+34 s two-person recording CAM++ found 2 speakers and ResNet34 found 3. Kikuyu, Dholuo and Swahili
+conversations are not measured yet: `make eval-diarization` runs them on WAXAL.
 
 ### Troubleshooting
 

@@ -46,6 +46,8 @@ class AudioInput:
     wav_path: str
     samples: object  # numpy float32 array in [-1, 1]
     sample_rate: int = 16000
+    # Seconds where the speaker changes; engines without word timings cut there.
+    cuts: list = field(default_factory=list)
 
     @property
     def duration(self) -> float:

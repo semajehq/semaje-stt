@@ -12,7 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from .base import Engine, TranscriptResult, Segment, AudioInput
 from .. import config
-from ..audio import split_on_silence
+from ..audio import split_at_cuts
 from ..models import MODEL_ROOT, omnilingual_marker
 
 
@@ -107,7 +107,7 @@ class OmnilingualEngine(Engine):
             raise ValueError("The Omnilingual engine only supports task=transcribe.")
         self.load()
         sr = audio.sample_rate
-        chunks = split_on_silence(audio.samples, sr, max_chunk_sec=config.OMNILINGUAL_MAX_CHUNK_SEC)
+        chunks = split_at_cuts(audio.samples, audio.cuts, sr, max_chunk_sec=config.OMNILINGUAL_MAX_CHUNK_SEC)
         inputs = [{"waveform": audio.samples[s:e], "sample_rate": sr} for s, e in chunks]
         texts = self._run(inputs, language) if inputs else []
         segments = assemble_segments(chunks, texts, sr)
