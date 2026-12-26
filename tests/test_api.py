@@ -237,8 +237,8 @@ def test_languages_endpoint_filters(client):
 def test_models_registry_lists_both_families(client):
     body = client.get("/models").json()
     families = {m["family"] for m in body["models"]}
-    assert families == {"whisper", "omnilingual"}
-    assert all(m["license"]["spdx"] in ("MIT", "Apache-2.0") for m in body["models"])
+    assert families == {"whisper", "omnilingual", "diarization"}
+    assert all(m["license"]["spdx"] in ("MIT", "Apache-2.0", "CC-BY-4.0") for m in body["models"])
     assert body["hardware"]["cpuCount"] >= 1
 
 

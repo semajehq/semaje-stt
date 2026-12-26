@@ -29,11 +29,11 @@ from .audio import (
     TARGET_SR, AudioError, UploadTooLarge, channel_filter, check_decoded_duration, normalize, probe,
     read_wav, safe_suffix,
 )
-from .diarization import diarize_segments
+from .diarization import assign_speakers, find_turns, speaker_changes
 from .engines import AudioInput, Engine, get_engine
 from .models import (
-    WHISPER_BACKENDS, ENGINES, active_config, delete_model, download_model, hardware_info,
-    list_models, model_exists, omnilingual_available, omnilingual_unavailable_reason, save_active,
+    WHISPER_BACKENDS, ENGINES, active_config, active_diarization, delete_model, download_model, hardware_info,
+    is_installed, list_models, model_exists, omnilingual_available, omnilingual_unavailable_reason, save_active,
 )
 from .router import Decision, UnknownLanguage, prefer_mms, registry, route, whisper_strong
 
@@ -178,6 +178,12 @@ def _warmup() -> None:
                     hub.disable("omnilingual", f"runtime failed to load: {exc}")
                 _log(logging.ERROR, "warmup.engine_disabled" if family == "omnilingual" else "warmup.failed",
                      engine=family, error=str(exc))
+        if config.DIARIZATION_MODEL and not active_diarization():
+            try:
+                download_model("diarization", config.DIARIZATION_MODEL)
+                _log(logging.INFO, "warmup.done", engine="diarization")
+            except Exception as exc:  # noqa: BLE001 - speaker labels are optional; transcription goes on
+                _log(logging.WARNING, "warmup.failed", engine="diarization", error=str(exc))
     finally:
         _warmup_state = "done"
 
@@ -379,6 +385,8 @@ def health():
         "notLoaded": sorted(f for f, e in engines.items() if e and not e["ready"]) if _warmup_state == "done" else [],
         # family -> why it is missing (e.g. Linux arm64 images are Whisper-only)
         "unavailable": dict(hub.unavailable),
+        # speaker model in use, or null when transcripts carry no speakers
+        "diarization": {"model": active_diarization()} if active_diarization() else None,
         "arch": hardware_info()["arch"],
         "routing": config.ROUTING,
         "inflight": _inflight,
@@ -470,6 +478,11 @@ def activate(req: ModelRequest, request: Request):
         return _error(request, 400, "unknown backend or model", "unknown_model")
     if req.backend == "omnilingual" and not omnilingual_available():
         return _error(request, 400, "omnilingual-asr is not installed on this host", "engine_unavailable")
+    if req.backend == "diarization":
+        if not is_installed(req.backend, req.model):
+            return _error(request, 400, "download this model before using it", "model_activate_failed")
+        save_active(req.backend, req.model)
+        return {"ok": True, "active": {"backend": req.backend, "model": req.model}}
     try:
         replacement = get_engine(req.backend, req.model)
         save_active(req.backend, req.model)
@@ -508,8 +521,22 @@ def _canonical(requested, engine_language: str, family: str):
         return None
 
 
+def _find_turns(wav: str, speakers: int, duration: float, request_id: str) -> tuple[list, dict]:
+    """Speaker turns, or none with the reason: a diarization failure must not lose the transcript."""
+    if duration == 0:
+        return [], {"backend": "none", "model": None, "speakers": 0, "reason": "The recording is empty."}
+    try:
+        return find_turns(wav, speakers)
+    except Exception as exc:  # noqa: BLE001
+        metrics.FAILURES.labels(code="diarization").inc()
+        _log(logging.ERROR, "diarize.failed", requestId=request_id, error=str(exc), errorType=type(exc).__name__)
+        return [], {"backend": "none", "model": None, "speakers": 0,
+                    "reason": f"Speaker detection failed; see STT logs for requestId {request_id}."}
+
+
 def _transcribe_blocking(src: str, workdir: str, language: str, task: str, diarize: bool,
-                         policy: str, channel: str, enhance: bool) -> dict:
+                         policy: str, channel: str, enhance: bool, speakers: int = 0,
+                         request_id: str = "") -> dict:
     timings = {}
     t0 = time.perf_counter()
     info = probe(src)
@@ -541,6 +568,13 @@ def _transcribe_blocking(src: str, workdir: str, language: str, task: str, diari
     else:
         engine = hub.get(decision.engine)
 
+    turns, speaker_info = [], None
+    if diarize:
+        t3 = time.perf_counter()
+        turns, speaker_info = _find_turns(wav, speakers, audio.duration, request_id)
+        audio.cuts = speaker_changes(turns)
+        timings["diarizeMs"] = round((time.perf_counter() - t3) * 1000, 1)
+
     t2 = time.perf_counter()
     if audio.duration == 0:
         from .engines import TranscriptResult
@@ -551,14 +585,13 @@ def _transcribe_blocking(src: str, workdir: str, language: str, task: str, diari
     timings["transcribeMs"] = round((time.perf_counter() - t2) * 1000, 1)
 
     resolved = _canonical(lang, result.language, engine.family)
-    payload = None
-    if diarize:
-        t3 = time.perf_counter()
-        result.segments, diarization_backend = diarize_segments(wav, result.segments)
-        timings["diarizeMs"] = round((time.perf_counter() - t3) * 1000, 1)
-        payload = result.to_dict()
-        payload["diarizationBackend"] = diarization_backend
-    payload = payload or result.to_dict()
+    if turns:
+        # Word times of a translation do not follow the original speech closely enough to split on.
+        result.segments = assign_speakers(result.segments, turns, use_words=task == "transcribe")
+    payload = result.to_dict()
+    if speaker_info:
+        payload["diarizationBackend"] = speaker_info["backend"]
+        payload["diarization"] = speaker_info
     payload.update({
         "engine": engine.family,
         "engineLanguage": result.language or decision.language,
@@ -584,6 +617,7 @@ async def transcribe(
     engine: str = Form(""),
     channel: str = Form("mix"),
     enhance: bool = Form(False),
+    speakers: int = Form(0, ge=0, le=20),
 ):
     if task not in ("transcribe", "translate"):
         return _error(request, 400, f"invalid task: {task}", "invalid_task")
@@ -611,6 +645,7 @@ async def transcribe(
         try:
             payload = await run_bounded(
                 _transcribe_blocking, src, workdir, language, task, diarize, policy, channel, enhance,
+                speakers, request_id,
                 cleanup=lambda: shutil.rmtree(workdir, ignore_errors=True), request_id=request_id,
                 timeout=config.TRANSCRIBE_TIMEOUT_SEC or None,
             )

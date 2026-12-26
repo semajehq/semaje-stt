@@ -5,12 +5,15 @@ operator can see exactly what runs on their hardware and under which terms.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import platform
 import shutil
+import threading
 from pathlib import Path
-from urllib.request import urlretrieve
+from urllib.parse import quote
+from urllib.request import urlopen, urlretrieve
 
 from . import config
 
@@ -19,7 +22,7 @@ MODEL_ROOT = Path(os.getenv("STT_MODEL_DIR", os.getenv("WHISPER_MODEL_DIR", os.g
 ACTIVE_FILE = MODEL_ROOT / ".semaje-active.json"
 
 WHISPER_BACKENDS = ("faster-whisper", "whisper.cpp")
-ENGINES = (*WHISPER_BACKENDS, "omnilingual")
+ENGINES = (*WHISPER_BACKENDS, "omnilingual", "diarization")
 
 WHISPER_LICENSE = {"spdx": "MIT", "url": "https://github.com/openai/whisper/blob/main/LICENSE"}
 OMNILINGUAL_LICENSE = {"spdx": "Apache-2.0", "url": "https://github.com/facebookresearch/omnilingual-asr/blob/main/LICENSE"}
@@ -64,6 +67,44 @@ OMNILINGUAL_MODELS = [
      "speed": "slowest", "accuracy": "highest"},
 ]
 
+# Speaker models (sherpa-onnx, Apache-2.0). Each choice is a voice model that tells people apart,
+# paired with one shared model that finds where speech starts, stops and overlaps. Files are pinned
+# to a commit and checked against their SHA-256. `threshold`: see config.DIARIZATION_THRESHOLD;
+# tuned with evals/eval_diarization.py for the two smaller WeSpeaker models, the library's default for the rest.
+_HF = "https://huggingface.co/csukuangfj"
+_VOICE_REPO = f"{_HF}/speaker-embedding-models/resolve/7829dca2f727a909e19d85983779c16db91a8f98"
+SEGMENTATION = {
+    "file": "pyannote-segmentation-3.0.onnx",
+    "url": f"{_HF}/sherpa-onnx-pyannote-segmentation-3-0/resolve/9403a6902bb58e3d5ae8c7e77c3422de279db2e0/model.onnx",
+    "sha256": "220ad67ca923bef2fa91f2390c786097bf305bceb5e261d4af67b38e938e1079",
+}
+_CC_BY = "CC-BY-4.0"
+_WESPEAKER = "https://github.com/wenet-e2e/wespeaker/blob/master/docs/pretrained.md#model-license"
+DIARIZATION_MODELS = [
+    {"id": "wespeaker-campplus", "label": "WeSpeaker CAM++", "diskMb": 35, "ramMb": 500, "vramMb": 0,
+     "speed": "fastest", "summary": "Good default: fast, and the best in our tests.",
+     "file": "wespeaker_en_voxceleb_CAM++_LM.onnx", "threshold": 0.6,
+     "sha256": "0be5daa2973ccf935ff75016ac908e78a2b8bba6b0d92a4d51474a6f4e767704", "license": (_CC_BY, _WESPEAKER)},
+    {"id": "wespeaker-resnet34", "label": "WeSpeaker ResNet34", "diskMb": 33, "ramMb": 500, "vramMb": 0,
+     "speed": "balanced", "summary": "An alternative when CAM++ mixes two people up.",
+     "file": "wespeaker_en_voxceleb_resnet34_LM.onnx", "threshold": 0.5,
+     "sha256": "ce2c5db3fb2c438f1d58de35577c951bc27ea0d41ef74968de4a480a1a59e39b", "license": (_CC_BY, _WESPEAKER)},
+    {"id": "wespeaker-resnet293", "label": "WeSpeaker ResNet293", "diskMb": 120, "ramMb": 900, "vramMb": 0,
+     "speed": "slow", "summary": "Largest WeSpeaker voice model offered here.",
+     "file": "wespeaker_en_voxceleb_resnet293_LM.onnx", "threshold": 0.5,
+     "sha256": "2aabeca5e19cc249b2cffe709953ca7302e7eb6477b9e2ce81ab919be7e9ddcd", "license": (_CC_BY, _WESPEAKER)},
+    {"id": "nemo-titanet-large", "label": "NVIDIA TitaNet Large", "diskMb": 107, "ramMb": 900, "vramMb": 0,
+     "speed": "balanced", "summary": "NVIDIA NeMo voice model.",
+     "file": "nemo_en_titanet_large.onnx", "threshold": 0.5,
+     "sha256": "d51abcf31717ef28162f26acb9d44dd4127c3d44c9b8624f699f3425daca8e77",
+     "license": (_CC_BY, "https://huggingface.co/nvidia/speakerverification_en_titanet_large")},
+    {"id": "3dspeaker-campplus-zh-en", "label": "3D-Speaker CAM++ (Chinese and English)", "diskMb": 34, "ramMb": 500,
+     "vramMb": 0, "speed": "fastest", "summary": "Trained on Chinese and English voices.",
+     "file": "3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx", "threshold": 0.5,
+     "sha256": "53cab20ba8f2eb2f6e2d89ecc18e88ef3222169b61b4419cbc13666744a4574b",
+     "license": ("Apache-2.0", "https://github.com/modelscope/3D-Speaker/blob/main/LICENSE")},
+]
+
 # Kept for callers that only know about Whisper sizes.
 MODEL_REGISTRY = WHISPER_MODELS
 
@@ -96,11 +137,12 @@ def hardware_info() -> dict:
         "computeType": config.COMPUTE_TYPE,
         "recommendedModel": recommended,
         "recommendedOmnilingualModel": omni,
+        "recommendedDiarizationModel": DIARIZATION_MODELS[0]["id"],
     }
 
 
 def model_exists(model: str | None, engine: str = "faster-whisper") -> bool:
-    registry = OMNILINGUAL_MODELS if engine == "omnilingual" else WHISPER_MODELS
+    registry = {"omnilingual": OMNILINGUAL_MODELS, "diarization": DIARIZATION_MODELS}.get(engine, WHISPER_MODELS)
     return any(item["id"] == model for item in registry)
 
 
@@ -115,6 +157,7 @@ def _default_active() -> dict:
     return {
         "whisper": {"backend": config.BACKEND, "model": config.MODEL},
         "omnilingual": {"model": config.OMNILINGUAL_MODEL},
+        "diarization": {"model": config.DIARIZATION_MODEL if model_exists(config.DIARIZATION_MODEL, "diarization") else None},
     }
 
 
@@ -135,6 +178,9 @@ def active_config() -> dict:
     omni = stored.get("omnilingual")
     if isinstance(omni, dict) and model_exists(omni.get("model"), "omnilingual"):
         active["omnilingual"] = {"model": omni["model"]}
+    speakers = stored.get("diarization")
+    if isinstance(speakers, dict) and model_exists(speakers.get("model"), "diarization"):
+        active["diarization"] = {"model": speakers["model"]}
     return active
 
 
@@ -144,6 +190,8 @@ def save_active(engine: str, model: str) -> dict:
     active = active_config()
     if engine == "omnilingual":
         active["omnilingual"] = {"model": model}
+    elif engine == "diarization":
+        active["diarization"] = {"model": model}
     else:
         active["whisper"] = {"backend": engine, "model": model}
     MODEL_ROOT.mkdir(parents=True, exist_ok=True)
@@ -156,7 +204,41 @@ def model_path(engine: str, model: str) -> Path:
         return MODEL_ROOT / "faster-whisper" / model
     if engine == "omnilingual":
         return MODEL_ROOT / "omnilingual"
+    if engine == "diarization":
+        return MODEL_ROOT / "diarization" / diarization_spec(model)["file"]
     return MODEL_ROOT / "whisper.cpp" / f"ggml-{model}.bin"
+
+
+def diarization_spec(model: str) -> dict:
+    return next(item for item in DIARIZATION_MODELS if item["id"] == model)
+
+
+def segmentation_path() -> Path:
+    return MODEL_ROOT / "diarization" / SEGMENTATION["file"]
+
+
+def _has_module(name: str) -> bool:
+    import importlib.util
+    try:
+        return importlib.util.find_spec(name) is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def pyannote_available() -> bool:
+    return _has_module("pyannote.audio") if _has_module("pyannote") else False
+
+
+def diarization_unavailable_reason() -> str | None:
+    return None if _has_module("sherpa_onnx") else "sherpa-onnx is not installed (pip install -r requirements.txt)"
+
+
+def active_diarization() -> str | None:
+    """The speaker model in use: selected, on disk, and runnable here."""
+    model = active_config()["diarization"]["model"]
+    if model and is_installed("diarization", model) and not diarization_unavailable_reason():
+        return model
+    return None
 
 
 def omnilingual_marker(model: str) -> Path:
@@ -167,6 +249,8 @@ def is_installed(engine: str, model: str) -> bool:
     if engine == "omnilingual":
         return omnilingual_marker(model).exists()
     path = model_path(engine, model)
+    if engine == "diarization":
+        return path.exists() and segmentation_path().exists()
     return (path / "config.json").exists() if engine == "faster-whisper" else path.exists()
 
 
@@ -230,7 +314,43 @@ def list_models() -> list[dict]:
             "active": active["omnilingual"]["model"] == item["id"],
             "available": omni_ok,
         })
+    speakers_ok = diarization_unavailable_reason() is None
+    for item in DIARIZATION_MODELS:
+        spdx, url = item["license"]
+        rows.append({
+            **{k: v for k, v in item.items() if k not in ("file", "sha256", "threshold")},
+            "backend": "diarization",
+            "engine": "diarization",
+            "family": "diarization",
+            "license": {"spdx": spdx, "url": url},
+            "installed": is_installed("diarization", item["id"]),
+            "cachedBytes": cache_size(model_path("diarization", item["id"])),
+            "active": active_diarization() == item["id"],
+            "available": speakers_ok,
+        })
     return rows
+
+
+_fetch_lock = threading.Lock()
+
+
+def _fetch(url: str, target: Path, sha256: str) -> None:
+    """Download to a temporary name and move into place only when the checksum matches."""
+    if target.exists():
+        return
+    target.parent.mkdir(parents=True, exist_ok=True)
+    part = target.with_name(target.name + ".part")
+    digest = hashlib.sha256()
+    try:
+        with urlopen(url, timeout=60) as response, open(part, "wb") as out:  # noqa: S310 - fixed https URLs above
+            while chunk := response.read(1024 * 1024):
+                digest.update(chunk)
+                out.write(chunk)
+        if digest.hexdigest() != sha256:
+            raise ValueError(f"{target.name}: the downloaded file does not match its published checksum")
+        part.replace(target)
+    finally:
+        part.unlink(missing_ok=True)
 
 
 def download_model(engine: str, model: str) -> dict:
@@ -252,6 +372,13 @@ def download_model(engine: str, model: str) -> dict:
         # fairseq2 resolves + caches checkpoints on first load; loading is the download.
         from .engines.omnilingual_engine import OmnilingualEngine
         OmnilingualEngine(model).load()
+    elif engine == "diarization":
+        spec = diarization_spec(model)
+        with _fetch_lock:
+            _fetch(SEGMENTATION["url"], segmentation_path(), SEGMENTATION["sha256"])
+            _fetch(f"{_VOICE_REPO}/{quote(spec['file'])}", target, spec["sha256"])
+            if not active_diarization():
+                save_active(engine, model)  # the first one downloaded is the one to use
     else:
         raise ValueError(f"unknown engine: {engine}")
     return {"backend": engine, "model": model, "cachedBytes": cache_size(target)}
@@ -264,6 +391,16 @@ def delete_model(engine: str, model: str) -> None:
         if active["omnilingual"]["model"] == model:
             raise ValueError("activate another model before deleting this one")
         omnilingual_marker(model).unlink(missing_ok=True)
+        return
+    if engine == "diarization":
+        # Speaker labels are optional, so the model in use can go too; another downloaded one takes over.
+        model_path(engine, model).unlink(missing_ok=True)
+        if active["diarization"]["model"] == model:
+            other = next((m["id"] for m in DIARIZATION_MODELS if is_installed(engine, m["id"])), None)
+            if other:
+                save_active(engine, other)
+            else:
+                segmentation_path().unlink(missing_ok=True)
         return
     if active["whisper"] == {"backend": engine, "model": model}:
         raise ValueError("activate another model before deleting this one")

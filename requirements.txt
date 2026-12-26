@@ -3,6 +3,7 @@ semaje-languages @ https://github.com/semajehq/semaje-languages/archive/refs/tag
 faster-whisper==1.1.1          # MIT
 # faster-whisper imports `requests` at load but doesn't pin it.
 requests>=2.31
+sherpa-onnx==2.0.4             # Apache-2.0: speaker diarization, no torch; models are downloaded on request
 fastapi==0.115.0
 uvicorn==0.30.6
 python-multipart==0.0.9

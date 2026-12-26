@@ -12,7 +12,7 @@ DOCS = {p.name: p.read_text(encoding="utf-8") for p in
 
 # Env the platform's docker-compose.yml (semajehq/semaje) sets on the stt service.
 COMPOSE_STT_ENV = [
-    "STT_ROUTING", "STT_WHISPER_BACKEND", "STT_WHISPER_MODEL", "STT_OMNILINGUAL_MODEL", "STT_DEVICE",
+    "STT_ROUTING", "STT_WHISPER_BACKEND", "STT_WHISPER_MODEL", "STT_OMNILINGUAL_MODEL", "STT_DIARIZATION_MODEL", "STT_DEVICE",
     "STT_COMPUTE_TYPE", "STT_MAX_CONCURRENCY", "STT_API_TOKEN", "STT_ALLOW_NONCOMMERCIAL", "STT_MMS_LANGUAGES",
     "EVAL_REPORT_PATH",
 ]

@@ -239,6 +239,14 @@ def read_wav(path: str):
     return np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
 
 
+def split_at_cuts(samples, cuts: list[float], sr: int = TARGET_SR, **kwargs) -> list[tuple[int, int]]:
+    """split_on_silence within each stretch between `cuts` (seconds), so no chunk crosses one. Pure."""
+    if not cuts or not len(samples):
+        return split_on_silence(samples, sr, **kwargs)
+    edges = sorted({0, len(samples), *(min(max(0, int(c * sr)), len(samples)) for c in cuts)})
+    return [(a + s, a + e) for a, b in zip(edges, edges[1:]) for s, e in split_on_silence(samples[a:b], sr, **kwargs)]
+
+
 def split_on_silence(
     samples,
     sr: int = TARGET_SR,

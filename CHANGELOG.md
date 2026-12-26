@@ -8,6 +8,25 @@ push tag `vX.Y.Z`. CI refuses a tag that does not match the code version.
 
 ## [Unreleased]
 
+## [2.2.0] - 2026-12-27
+
+### Added
+- Speaker diarization with a choice of five downloadable models (`GET /models`, backend
+  `diarization`), run by sherpa-onnx (Apache-2.0): CPU, no PyTorch, no account. Files are pinned and
+  checked by SHA-256. `POST /transcribe` takes `speakers`, and answers with `diarization`.
+- Segments are split where the speaker changes: by word times on Whisper, by cutting the audio at
+  speaker changes on Omnilingual, so 1,600+ languages get labels.
+- `STT_DIARIZATION_MODEL`, `STT_DIARIZATION_THRESHOLD`, `STT_DIARIZATION_THREADS`;
+  `make eval-diarization`.
+
+### Changed
+- Without a speaker model, `diarize=true` returns no `speaker` and says why. It used to label
+  everyone `SPEAKER_00` (`diarizationBackend: "single-speaker-fallback"`), which was a guess.
+- Speakers are named `Speaker 1`, `Speaker 2`. pyannote's `diarizationBackend` is `pyannote`, as
+  the contract said (was `pyannote-local`).
+- Detection runs in its own process, so health checks answer during long recordings, and a
+  detection failure no longer fails the transcription.
+
 ## [2.1.0] - 2026-12-22
 
 ### Added
