@@ -13,9 +13,10 @@ import shutil
 import threading
 from pathlib import Path
 from urllib.parse import quote
-from urllib.request import urlopen, urlretrieve
+from urllib.request import urlopen
 
 from . import config
+from .catalog import FASTER_WHISPER_EXTRA, WHISPER_CPP_EXTRA, WHISPER_CPP_REVISION, WHISPER_CPP_SHA256
 
 DEFAULT_MODEL_ROOT = Path(__file__).resolve().parents[1] / "data" / "models"
 MODEL_ROOT = Path(os.getenv("STT_MODEL_DIR", os.getenv("WHISPER_MODEL_DIR", os.getenv("HF_HOME", str(DEFAULT_MODEL_ROOT)))))
@@ -70,7 +71,7 @@ OMNILINGUAL_MODELS = [
 # Speaker models (sherpa-onnx, Apache-2.0). Each choice is a voice model that tells people apart,
 # paired with one shared model that finds where speech starts, stops and overlaps. Files are pinned
 # to a commit and checked against their SHA-256. `threshold`: see config.DIARIZATION_THRESHOLD;
-# tuned with evals/eval_diarization.py for the two smaller WeSpeaker models, the library's default for the rest.
+# tuned with evals/eval_diarization.py for CAM++ and ResNet34, the library's default for the rest.
 _HF = "https://huggingface.co/csukuangfj"
 _VOICE_REPO = f"{_HF}/speaker-embedding-models/resolve/7829dca2f727a909e19d85983779c16db91a8f98"
 SEGMENTATION = {
@@ -80,6 +81,7 @@ SEGMENTATION = {
 }
 _CC_BY = "CC-BY-4.0"
 _WESPEAKER = "https://github.com/wenet-e2e/wespeaker/blob/master/docs/pretrained.md#model-license"
+_3DSPEAKER = "https://github.com/modelscope/3D-Speaker/blob/main/LICENSE"
 DIARIZATION_MODELS = [
     {"id": "wespeaker-campplus", "label": "WeSpeaker CAM++", "diskMb": 35, "ramMb": 500, "vramMb": 0,
      "speed": "fastest", "summary": "Good default: fast, and the best in our tests.",
@@ -93,6 +95,14 @@ DIARIZATION_MODELS = [
      "speed": "slow", "summary": "Largest WeSpeaker voice model offered here.",
      "file": "wespeaker_en_voxceleb_resnet293_LM.onnx", "threshold": 0.5,
      "sha256": "2aabeca5e19cc249b2cffe709953ca7302e7eb6477b9e2ce81ab919be7e9ddcd", "license": (_CC_BY, _WESPEAKER)},
+    {"id": "wespeaker-resnet152", "label": "WeSpeaker ResNet152", "diskMb": 85, "ramMb": 800, "vramMb": 0,
+     "speed": "slow", "summary": "Between ResNet34 and ResNet221 in size.",
+     "file": "wespeaker_en_voxceleb_resnet152_LM.onnx", "threshold": 0.5,
+     "sha256": "4ff3f07cad88fb4697ecf3358ab5634f7217e8398b24bd6da43bf48dd3567423", "license": (_CC_BY, _WESPEAKER)},
+    {"id": "wespeaker-resnet221", "label": "WeSpeaker ResNet221", "diskMb": 101, "ramMb": 900, "vramMb": 0,
+     "speed": "slow", "summary": "A step below ResNet293 in size.",
+     "file": "wespeaker_en_voxceleb_resnet221_LM.onnx", "threshold": 0.5,
+     "sha256": "e6a9d43b06333420cf01b36c98b0c9b07ed3b07ed401c2eb164c1dd5577b3803", "license": (_CC_BY, _WESPEAKER)},
     {"id": "nemo-titanet-large", "label": "NVIDIA TitaNet Large", "diskMb": 107, "ramMb": 900, "vramMb": 0,
      "speed": "balanced", "summary": "NVIDIA NeMo voice model.",
      "file": "nemo_en_titanet_large.onnx", "threshold": 0.5,
@@ -102,8 +112,25 @@ DIARIZATION_MODELS = [
      "vramMb": 0, "speed": "fastest", "summary": "Trained on Chinese and English voices.",
      "file": "3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx", "threshold": 0.5,
      "sha256": "53cab20ba8f2eb2f6e2d89ecc18e88ef3222169b61b4419cbc13666744a4574b",
-     "license": ("Apache-2.0", "https://github.com/modelscope/3D-Speaker/blob/main/LICENSE")},
+     "license": ("Apache-2.0", _3DSPEAKER)},
+    {"id": "3dspeaker-eres2net-en", "label": "3D-Speaker ERes2Net (English)", "diskMb": 33, "ramMb": 500,
+     "vramMb": 0, "speed": "balanced", "summary": "Trained on English recordings.",
+     "file": "3dspeaker_speech_eres2net_sv_en_voxceleb_16k.onnx", "threshold": 0.5,
+     "sha256": "c4947caf150b8502fdd75bbe4089b971ab1ec42e90ee3ba547faca2cde44d9ee",
+     "license": ("Apache-2.0", _3DSPEAKER)},
+    {"id": "3dspeaker-eres2netv2-zh", "label": "3D-Speaker ERes2NetV2 (Chinese)", "diskMb": 78, "ramMb": 800,
+     "vramMb": 0, "speed": "balanced", "summary": "Trained on Chinese voices.",
+     "file": "3dspeaker_speech_eres2netv2_sv_zh-cn_16k-common.onnx", "threshold": 0.5,
+     "sha256": "eda0bf86422a9725a3523d5a1d3d75dedf340664e0ba65cfc1c7b2a78b6cf0b5",
+     "license": ("Apache-2.0", _3DSPEAKER)},
 ]
+
+REGISTRY = {
+    "faster-whisper": [*WHISPER_MODELS, *FASTER_WHISPER_EXTRA],
+    "whisper.cpp": [*WHISPER_MODELS, *WHISPER_CPP_EXTRA],
+    "omnilingual": OMNILINGUAL_MODELS,
+    "diarization": DIARIZATION_MODELS,
+}
 
 # Kept for callers that only know about Whisper sizes.
 MODEL_REGISTRY = WHISPER_MODELS
@@ -142,8 +169,16 @@ def hardware_info() -> dict:
 
 
 def model_exists(model: str | None, engine: str = "faster-whisper") -> bool:
-    registry = {"omnilingual": OMNILINGUAL_MODELS, "diarization": DIARIZATION_MODELS}.get(engine, WHISPER_MODELS)
-    return any(item["id"] == model for item in registry)
+    return any(item["id"] == model for item in REGISTRY.get(engine, WHISPER_MODELS))
+
+
+def model_spec(engine: str, model: str) -> dict:
+    return next((item for item in REGISTRY.get(engine, ()) if item["id"] == model), {})
+
+
+def model_language(engine: str, model: str) -> str | None:
+    """ISO 639-3 code of the only language this model knows; None for a general model."""
+    return model_spec(engine, model).get("language")
 
 
 def require_known(engine: str, model: str) -> None:
@@ -154,15 +189,20 @@ def require_known(engine: str, model: str) -> None:
 
 
 def _default_active() -> dict:
+    only = model_language(config.BACKEND, config.MODEL)
+    if only:
+        raise ValueError(f"STT_WHISPER_MODEL={config.MODEL} only knows one language ({only}). Set a general model such as "
+                         "base, then download and use this one from the model list.")
     return {
         "whisper": {"backend": config.BACKEND, "model": config.MODEL},
         "omnilingual": {"model": config.OMNILINGUAL_MODEL},
         "diarization": {"model": config.DIARIZATION_MODEL if model_exists(config.DIARIZATION_MODEL, "diarization") else None},
+        "languages": {},  # ISO 639-3 -> {"backend", "model"}: single-language models in use
     }
 
 
 def active_config() -> dict:
-    """{"whisper": {"backend", "model"}, "omnilingual": {"model"}} — persisted choice or env defaults."""
+    """{"whisper": {"backend", "model"}, "omnilingual": {"model"}, ...}: persisted choice or env defaults."""
     active = _default_active()
     try:
         stored = json.loads(ACTIVE_FILE.read_text(encoding="utf-8"))
@@ -173,7 +213,8 @@ def active_config() -> dict:
     # v1 file (Whisper-only service) stored {"backend", "model"} at the top level.
     whisper = stored.get("whisper", stored)
     if isinstance(whisper, dict) and whisper.get("backend") in WHISPER_BACKENDS \
-            and model_exists(whisper.get("model")):
+            and model_exists(whisper.get("model"), whisper["backend"]) \
+            and not model_language(whisper["backend"], whisper["model"]):
         active["whisper"] = {"backend": whisper["backend"], "model": whisper["model"]}
     omni = stored.get("omnilingual")
     if isinstance(omni, dict) and model_exists(omni.get("model"), "omnilingual"):
@@ -181,6 +222,11 @@ def active_config() -> dict:
     speakers = stored.get("diarization")
     if isinstance(speakers, dict) and model_exists(speakers.get("model"), "diarization"):
         active["diarization"] = {"model": speakers["model"]}
+    languages = stored.get("languages")
+    for language, pick in (languages.items() if isinstance(languages, dict) else ()):
+        if isinstance(pick, dict) and pick.get("backend") in WHISPER_BACKENDS \
+                and model_language(pick["backend"], pick.get("model")) == language:
+            active["languages"][language] = {"backend": pick["backend"], "model": pick["model"]}
     return active
 
 
@@ -192,8 +238,24 @@ def save_active(engine: str, model: str) -> dict:
         active["omnilingual"] = {"model": model}
     elif engine == "diarization":
         active["diarization"] = {"model": model}
+    elif model_language(engine, model):
+        active["languages"][model_language(engine, model)] = {"backend": engine, "model": model}
     else:
         active["whisper"] = {"backend": engine, "model": model}
+    return _write_active(active)
+
+
+def stop_using(engine: str, model: str) -> dict:
+    """Hand a single-language model's language back to the general model. Its files stay."""
+    require_known(engine, model)
+    if not model_language(engine, model):
+        raise ValueError("only a single-language model can be switched off; choose another model instead")
+    active = active_config()
+    active["languages"] = {k: v for k, v in active["languages"].items() if v != {"backend": engine, "model": model}}
+    return _write_active(active)
+
+
+def _write_active(active: dict) -> dict:
     MODEL_ROOT.mkdir(parents=True, exist_ok=True)
     ACTIVE_FILE.write_text(json.dumps(active), encoding="utf-8")
     return active
@@ -259,7 +321,13 @@ def cache_size(path: Path) -> int:
         return path.stat().st_size
     if not path.exists():
         return 0
-    return sum(item.stat().st_size for item in path.rglob("*") if item.is_file())
+    total = 0
+    for item in path.rglob("*"):
+        try:
+            total += item.stat().st_size if item.is_file() else 0
+        except FileNotFoundError:
+            pass  # a download just moved it into place
+    return total
 
 
 def omnilingual_unavailable_reason() -> str | None:
@@ -283,21 +351,28 @@ def omnilingual_available() -> bool:
         return False
 
 
+_PRIVATE = ("repo", "revision", "sha256", "files", "whisperLanguage", "options")
+
+
 def list_models() -> list[dict]:
+    from semaje_languages import registry
     rows = []
     active = active_config()
     for backend in WHISPER_BACKENDS:
-        for item in WHISPER_MODELS:
+        for item in REGISTRY[backend]:
+            pick, language = {"backend": backend, "model": item["id"]}, item.get("language")
             rows.append({
-                **item,
+                **{k: v for k, v in item.items() if k not in _PRIVATE},
                 "backend": backend,
                 "engine": backend,
                 "family": "whisper",
-                "languages": 99,
-                "license": WHISPER_LICENSE,
+                "languages": 1 if language else 99,
+                "language": language,
+                "languageName": registry().resolve(language).name if language else None,
+                "license": item.get("license", WHISPER_LICENSE),
                 "installed": is_installed(backend, item["id"]),
                 "cachedBytes": cache_size(model_path(backend, item["id"])),
-                "active": active["whisper"] == {"backend": backend, "model": item["id"]},
+                "active": active["languages"].get(language) == pick if language else active["whisper"] == pick,
                 "available": True,
             })
     omni_ok = omnilingual_available()
@@ -328,14 +403,22 @@ def list_models() -> list[dict]:
             "active": active_diarization() == item["id"],
             "available": speakers_ok,
         })
+    for row in rows:
+        row["download"] = download_state(row["backend"], row["id"])
     return rows
 
 
-_fetch_lock = threading.Lock()
+# One download at a time per engine, so two requests never write the same file.
+_fetch_locks = {engine: threading.Lock() for engine in ENGINES}
 
 
-def _fetch(url: str, target: Path, sha256: str) -> None:
-    """Download to a temporary name and move into place only when the checksum matches."""
+def _offline() -> bool:
+    return os.getenv("HF_HUB_OFFLINE", "").strip().upper() in ("1", "ON", "YES", "TRUE")
+
+
+def _fetch(url: str, target: Path, sha256: str | None) -> None:
+    """Download to a temporary name and move into place only when the checksum matches.
+    None: a small text file, fixed by the commit in its URL."""
     if target.exists():
         return
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -346,7 +429,7 @@ def _fetch(url: str, target: Path, sha256: str) -> None:
             while chunk := response.read(1024 * 1024):
                 digest.update(chunk)
                 out.write(chunk)
-        if digest.hexdigest() != sha256:
+        if sha256 and digest.hexdigest() != sha256:
             raise ValueError(f"{target.name}: the downloaded file does not match its published checksum")
         part.replace(target)
     finally:
@@ -356,25 +439,34 @@ def _fetch(url: str, target: Path, sha256: str) -> None:
 def download_model(engine: str, model: str) -> dict:
     require_known(engine, model)
     target = model_path(engine, model)
+    spec = model_spec(engine, model)
+    if engine != "omnilingual" and _offline() and not is_installed(engine, model):
+        raise ValueError("Downloads are switched off on this server (HF_HUB_OFFLINE is set). "
+                         "Unset it for the speech service and restart it to download models.")
     target.parent.mkdir(parents=True, exist_ok=True)
-    if engine == "faster-whisper":
+    if engine == "faster-whisper" and spec.get("repo"):
+        base = f"https://huggingface.co/{spec['repo']}/resolve/{spec['revision']}"
+        with _fetch_locks[engine]:
+            _fetch(f"{base}/model.bin", target / "model.bin", spec["sha256"])
+            for name in spec["files"]:
+                _fetch(f"{base}/{name}", target / name, None)
+            _fetch(f"{base}/config.json", target / "config.json", None)  # last: it marks the model as installed
+    elif engine == "faster-whisper":
         from huggingface_hub import snapshot_download
         snapshot_download(
             repo_id=FASTER_WHISPER_REPOS.get(model, f"Systran/faster-whisper-{model}"),
             local_dir=str(target),
         )
     elif engine == "whisper.cpp":
-        urlretrieve(
-            f"https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-{model}.bin",
-            target,
-        )
+        with _fetch_locks[engine]:
+            _fetch(f"https://huggingface.co/ggerganov/whisper.cpp/resolve/{WHISPER_CPP_REVISION}/ggml-{model}.bin",
+                   target, WHISPER_CPP_SHA256[model])
     elif engine == "omnilingual":
         # fairseq2 resolves + caches checkpoints on first load; loading is the download.
         from .engines.omnilingual_engine import OmnilingualEngine
         OmnilingualEngine(model).load()
     elif engine == "diarization":
-        spec = diarization_spec(model)
-        with _fetch_lock:
+        with _fetch_locks[engine]:
             _fetch(SEGMENTATION["url"], segmentation_path(), SEGMENTATION["sha256"])
             _fetch(f"{_VOICE_REPO}/{quote(spec['file'])}", target, spec["sha256"])
             if not active_diarization():
@@ -384,8 +476,49 @@ def download_model(engine: str, model: str) -> dict:
     return {"backend": engine, "model": model, "cachedBytes": cache_size(target)}
 
 
+# (engine, model) -> {"state": "downloading" | "failed", "error"}; a finished download is just installed.
+_downloads: dict[tuple[str, str], dict] = {}
+_downloads_lock = threading.Lock()
+
+
+def start_download(engine: str, model: str) -> None:
+    """Download in the background: gigabytes take longer than an HTTP request may last.
+    Asking again while it runs changes nothing. Progress and failures show in list_models()."""
+    require_known(engine, model)
+    key = (engine, model)
+    with _downloads_lock:
+        if _downloads.get(key, {}).get("state") == "downloading":
+            return
+        _downloads[key] = {"state": "downloading", "error": None}
+
+    def run() -> None:
+        try:
+            download_model(engine, model)
+        except Exception as exc:  # noqa: BLE001 - shown on the model's row
+            _downloads[key] = {"state": "failed", "error": str(exc) or type(exc).__name__}
+        else:
+            _downloads.pop(key, None)
+
+    threading.Thread(target=run, daemon=True, name=f"download-{model}").start()
+
+
+def download_state(engine: str, model: str) -> dict | None:
+    """{"state", "error", "doneBytes", "totalBytes"}; bytes are null when the engine hides them. Total is approximate."""
+    state = _downloads.get((engine, model))
+    if not state:
+        return None
+    if engine == "omnilingual":
+        return {**state, "doneBytes": None, "totalBytes": None}
+    target = model_path(engine, model)
+    return {**state, "doneBytes": cache_size(target) + cache_size(target.with_name(target.name + ".part")),
+            "totalBytes": model_spec(engine, model)["diskMb"] * 1_000_000}
+
+
 def delete_model(engine: str, model: str) -> None:
     require_known(engine, model)
+    if _downloads.get((engine, model), {}).get("state") == "downloading":
+        raise ValueError("this model is still downloading")
+    _downloads.pop((engine, model), None)
     active = active_config()
     if engine == "omnilingual":
         if active["omnilingual"]["model"] == model:
@@ -404,6 +537,8 @@ def delete_model(engine: str, model: str) -> None:
         return
     if active["whisper"] == {"backend": engine, "model": model}:
         raise ValueError("activate another model before deleting this one")
+    if model_language(engine, model):
+        stop_using(engine, model)
     target = model_path(engine, model)
     if target.is_dir():
         shutil.rmtree(target)

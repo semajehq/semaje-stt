@@ -33,9 +33,11 @@ from .diarization import assign_speakers, find_turns, speaker_changes
 from .engines import AudioInput, Engine, get_engine
 from .models import (
     WHISPER_BACKENDS, ENGINES, active_config, active_diarization, delete_model, download_model, hardware_info,
-    is_installed, list_models, model_exists, omnilingual_available, omnilingual_unavailable_reason, save_active,
+    is_installed, list_models, model_exists, model_language, model_spec, omnilingual_available,
+    omnilingual_unavailable_reason, save_active, start_download,
+    stop_using,
 )
-from .router import Decision, UnknownLanguage, prefer_mms, registry, route, whisper_strong
+from .router import DETECT_MIN_PROB, Decision, UnknownLanguage, prefer_mms, registry, route, whisper_strong
 
 VERSION = __version__
 
@@ -81,6 +83,11 @@ class EngineHub:
         self.lock = threading.Lock()
         active = active_config()
         self.whisper: Engine | None = get_engine(active["whisper"]["backend"], active["whisper"]["model"])
+        # ISO 639-3 -> engine that takes over that one language from the general model
+        self.languages: dict[str, Engine] = {
+            language: get_engine(pick["backend"], pick["model"]) for language, pick in active["languages"].items()
+            if is_installed(pick["backend"], pick["model"])
+        }
         self.omnilingual: Engine | None = None
         # family -> operator-facing reason it is missing (surfaced in /health and 400s)
         self.unavailable: dict[str, str] = {}
@@ -113,11 +120,28 @@ class EngineHub:
 
     def swap(self, engine: Engine) -> None:
         with self.lock:
+            language = model_language(engine.name, engine.model)
+            if language:
+                self.languages[language] = engine
+                return
             if engine.family == "omnilingual":
                 self.omnilingual = engine
             else:
                 self.whisper = engine
             self.unavailable.pop(engine.family, None)
+
+    def for_language(self, iso3: str) -> Engine | None:
+        with self.lock:
+            return self.languages.get(iso3)
+
+    def forget(self, backend: str, model: str) -> None:
+        """Stop sending a language to this single-language model."""
+        with self.lock:
+            self.languages = {k: e for k, e in self.languages.items() if (e.name, e.model) != (backend, model)}
+
+    def describe_languages(self) -> dict:
+        with self.lock:
+            return {k: {"backend": e.name, "model": e.model, "ready": e.ready} for k, e in self.languages.items()}
 
     def describe(self) -> dict:
         with self.lock:
@@ -178,6 +202,13 @@ def _warmup() -> None:
                     hub.disable("omnilingual", f"runtime failed to load: {exc}")
                 _log(logging.ERROR, "warmup.engine_disabled" if family == "omnilingual" else "warmup.failed",
                      engine=family, error=str(exc))
+        for language, engine in list(hub.languages.items()):
+            try:
+                engine.load()
+                _log(logging.INFO, "warmup.done", engine=engine.name, model=engine.model, language=language)
+            except Exception as exc:  # noqa: BLE001 - the general model still serves this language
+                hub.forget(engine.name, engine.model)
+                _log(logging.WARNING, "warmup.failed", engine=engine.name, model=engine.model, error=str(exc))
         if config.DIARIZATION_MODEL and not active_diarization():
             try:
                 download_model("diarization", config.DIARIZATION_MODEL)
@@ -380,6 +411,8 @@ def health():
         "ready": is_ready(engines, _warmup_state, bool(hub.available())),
         "warmup": _warmup_state,
         "engines": engines,
+        # single-language models in use, by ISO 639-3 code
+        "languageModels": hub.describe_languages(),
         # installed but not loaded after warmup: requests retry the load; until then
         # `auto` may serve a language on a weaker engine
         "notLoaded": sorted(f for f, e in engines.items() if e and not e["ready"]) if _warmup_state == "done" else [],
@@ -444,6 +477,14 @@ class ModelRequest(BaseModel):
     model: str
 
 
+class DownloadRequest(ModelRequest):
+    wait: bool = True  # false: answer 202 at once and report progress in GET /models
+
+
+class ActivateRequest(ModelRequest):
+    use: bool = True  # false: stop using a single-language model
+
+
 @app.get("/models")
 def models():
     whisper = hub.describe()["whisper"] or {}
@@ -456,8 +497,11 @@ def models():
 
 
 @app.post("/models/download")
-def download(req: ModelRequest, request: Request):
+def download(req: DownloadRequest, request: Request):
     try:
+        if not req.wait:
+            start_download(req.backend, req.model)
+            return JSONResponse({"ok": True, "started": True, "backend": req.backend, "model": req.model}, status_code=202)
         return {"ok": True, **download_model(req.backend, req.model)}
     except (ValueError, OSError, ImportError, RuntimeError) as exc:
         return _error(request, 400, str(exc), "model_download_failed")
@@ -467,20 +511,29 @@ def download(req: ModelRequest, request: Request):
 def remove(backend: str, model: str, request: Request):
     try:
         delete_model(backend, model)
+        hub.forget(backend, model)
         return {"ok": True}
     except (ValueError, OSError) as exc:
         return _error(request, 400, str(exc), "model_delete_failed")
 
 
 @app.post("/models/activate")
-def activate(req: ModelRequest, request: Request):
+def activate(req: ActivateRequest, request: Request):
     if req.backend not in ENGINES or not model_exists(req.model, req.backend):
         return _error(request, 400, "unknown backend or model", "unknown_model")
+    if not req.use:
+        try:
+            stop_using(req.backend, req.model)
+        except (ValueError, OSError) as exc:
+            return _error(request, 400, str(exc), "model_activate_failed")
+        hub.forget(req.backend, req.model)
+        return {"ok": True, "active": None}
     if req.backend == "omnilingual" and not omnilingual_available():
         return _error(request, 400, "omnilingual-asr is not installed on this host", "engine_unavailable")
+    if (req.backend == "diarization" or model_language(req.backend, req.model)) \
+            and not is_installed(req.backend, req.model):
+        return _error(request, 400, "download this model before using it", "model_activate_failed")
     if req.backend == "diarization":
-        if not is_installed(req.backend, req.model):
-            return _error(request, 400, "download this model before using it", "model_activate_failed")
         save_active(req.backend, req.model)
         return {"ok": True, "active": {"backend": req.backend, "model": req.model}}
     try:
@@ -553,15 +606,26 @@ def _transcribe_blocking(src: str, workdir: str, language: str, task: str, diari
     lang = registry().resolve(language)
     available = hub.available()
     detected = None
-    if lang is None and policy == "auto" and available == {"whisper", "omnilingual"} \
-            and task == "transcribe" and audio.duration > 0:
+    # Knowing the language matters when it decides the engine: two families, or a single-language model.
+    chooses = (policy == "auto" and available == {"whisper", "omnilingual"}) \
+        or (policy != "omnilingual" and "whisper" in available and hub.describe_languages())
+    if lang is None and chooses and task == "transcribe" and audio.duration > 0:
         t1 = time.perf_counter()
         detected = hub.get("whisper").detect_language(audio)
         timings["detectMs"] = round((time.perf_counter() - t1) * 1000, 1)
 
     decision = route(lang, policy, available, detected=detected, task=task, strong=whisper_strong())
     target = lang or (registry().get(decision.canonical) if decision.canonical else None)
-    if prefer_mms(decision, target, config.ALLOW_NONCOMMERCIAL, config.MMS_LANGUAGES, hub.mms is not None):
+    if target is None and detected and detected[1] >= DETECT_MIN_PROB:
+        target = registry().from_whisper(detected[0])
+    # A single-language model writes everything in its language, so a weak guess must not reach it.
+    sure = lang is not None or bool(detected and detected[1] >= DETECT_MIN_PROB)
+    only = hub.for_language(target.iso3) if target and sure and task == "transcribe" and policy != "omnilingual" else None
+    if only:
+        engine = only
+        code = model_spec(only.name, only.model).get("whisperLanguage") or target.whisper
+        decision = Decision("whisper", code, target.code, f"{target.name} has its own model, {only.model}")
+    elif prefer_mms(decision, target, config.ALLOW_NONCOMMERCIAL, config.MMS_LANGUAGES, hub.mms is not None):
         engine = hub.get("mms")
         decision = Decision("mms", target.iso3, target.code,
                                   f"{target.name}: MMS-1b-all measured better (non-commercial opt-in)")
@@ -584,7 +648,7 @@ def _transcribe_blocking(src: str, workdir: str, language: str, task: str, diari
         result = engine.transcribe(audio, decision.language, task)
     timings["transcribeMs"] = round((time.perf_counter() - t2) * 1000, 1)
 
-    resolved = _canonical(lang, result.language, engine.family)
+    resolved = _canonical(target if only else lang, result.language, engine.family)
     if turns:
         # Word times of a translation do not follow the original speech closely enough to split on.
         result.segments = assign_speakers(result.segments, turns, use_words=task == "transcribe")

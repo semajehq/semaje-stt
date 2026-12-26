@@ -3,7 +3,7 @@ import math
 
 from .base import Engine, TranscriptResult, Segment, AudioInput
 from .. import config
-from ..models import download_model, model_path, is_installed
+from ..models import download_model, is_installed, model_path, model_spec
 
 
 class FasterWhisperEngine(Engine):
@@ -46,6 +46,7 @@ class FasterWhisperEngine(Engine):
             task=task,
             vad_filter=True,  # skip long silences, cuts hallucinated filler
             word_timestamps=True,
+            **model_spec(self.name, self.model_name).get("options", {}),
         )
         segments, parts = [], []
         for s in segments_iter:

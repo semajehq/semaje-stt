@@ -1,7 +1,7 @@
 # semaje-stt is a service, not a library; this file only configures tooling.
 [project]
 name = "semaje-stt"
-version = "2.2.0"
+version = "2.3.0"
 license = "Apache-2.0"
 requires-python = ">=3.10,<3.13"
 
