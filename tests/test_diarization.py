@@ -52,6 +52,18 @@ def test_words_in_a_gap_take_the_nearest_turn_and_overlap_keeps_the_current_spea
     assert [s.speaker for s in assign_speakers([seg], both)] == [A]
 
 
+def test_a_sentence_keeps_its_first_word_when_voices_overlap():
+    turns = [(0.0, 2.6, A), (2.4, 5.0, B)]
+    seg = Segment(0, 5, "That's right. You could", words=words(
+        (0.0, 1.0, " That's"), (1.0, 1.6, " right."), (2.3, 2.7, " You"), (2.7, 3.0, " could")))
+    # With only the word in the segment (nothing before it) the same holds.
+    for s in (seg, Segment(2.3, 3, "You could", words=seg.words[2:])):
+        assert [x.text for x in assign_speakers([Segment(s.start, s.end, s.text, words=list(s.words))], turns)][-1] == "You could"
+    # A one-word answer by someone else stays theirs.
+    answer = Segment(0, 5, "x", words=words((0, 1, " Ready?"), (1.2, 1.5, " Yes."), (1.7, 2.5, " Good.")))
+    assert [x.speaker for x in assign_speakers([answer], [(0, 1.1, A), (1.15, 1.6, B), (1.65, 3, A)])] == [A, B, A]
+
+
 def test_cuts_fall_between_speakers_and_ignore_very_short_turns():
     assert speaker_changes(TURNS) == [2.1]
     assert speaker_changes([(0, 2, A), (2, 2.4, B), (2.4, 6, A)]) == []

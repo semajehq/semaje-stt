@@ -46,6 +46,28 @@ def _speaker_at(turns: list[Turn], start: float, end: float, previous: str | Non
     return min(turns, key=lambda t: max(t[0] - end, start - t[1]))[2]
 
 
+def _join_stray_words(runs: list, turns: list[Turn]) -> list:
+    """Where voices overlap, a sentence's first word can land on the person before. Give a run's last word
+    to the next speaker when they are also talking then and it sits closer to their words. Pure."""
+    out: list = []
+    for i, (who, words) in enumerate(runs):
+        if i + 1 < len(runs):
+            next_who, next_words = runs[i + 1]
+            word = words[-1]
+            before = words[-2] if len(words) > 1 else out[-1][1][-1] if out else None
+            talking = any(w == next_who and min(b, word["end"]) > max(a, word["start"]) for a, b, w in turns)
+            gap_before = word["start"] - before["end"] if before else float("inf")
+            if talking and next_words[0]["start"] - word["end"] < gap_before:
+                next_words.insert(0, words.pop())
+        if not words:
+            continue
+        if out and out[-1][0] == who:
+            out[-1][1].extend(words)
+        else:
+            out.append((who, words))
+    return out
+
+
 def assign_speakers(segments: list[Segment], turns: list[Turn], use_words: bool = True) -> list[Segment]:
     """Label segments, splitting one at each change of speaker when it has word timings. Pure."""
     out: list[Segment] = []
@@ -63,6 +85,7 @@ def assign_speakers(segments: list[Segment], turns: list[Turn], use_words: bool 
                 runs[-1][1].append(word)
             else:
                 runs.append((current, [word]))
+        runs = _join_stray_words(runs, turns)
         if len(runs) == 1:
             seg.speaker = runs[0][0]
             out.append(seg)
